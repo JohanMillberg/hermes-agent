@@ -3085,6 +3085,12 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
             # and every Hermes-internal underscore-prefixed scaffolding key.
             for schema_foreign in ("tool_name", "codex_reasoning_items", "codex_message_items", "timestamp", "platform_message_id"):
                 api_msg.pop(schema_foreign, None)
+            # Mirror of the transport's role-qualified strip: ``name`` is
+            # schema-foreign on tool results only (strict providers reject
+            # with ``messages[N]: "name" is not supported by this endpoint``);
+            # it stays on user/assistant messages, where it is schema-valid.
+            if api_msg.get("role") == "tool":
+                api_msg.pop("name", None)
             # api_content (the persist-what-you-send sidecar) carries the
             # exact bytes every main-loop call sent for this message —
             # substitute it before dropping the key (Hermes bookkeeping,

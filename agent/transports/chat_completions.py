@@ -368,6 +368,14 @@ class ChatCompletionsTransport(ProviderTransport):
           ``Extra inputs are not permitted, field: 'messages[N].tool_name'``.
           Permissive providers (OpenRouter, MiniMax) silently ignore the
           field, which masked the bug for months.
+        - ``name`` on tool-result messages — schema-valid only on
+          user/assistant messages (the Chat Completions schema has no
+          ``name`` on ``role: tool``). Strict providers reject the whole
+          payload with ``messages[N]: "name" is not supported by this
+          endpoint`` (aki.io: ``contains item with unknown key name``;
+          the "Console Go" upstream behind opencode-go), which breaks
+          every tool call in the session. The removal is role-qualified:
+          ``name`` stays on user/assistant messages.
         - Hermes-internal scaffolding markers — any top-level message key
           starting with ``_`` (e.g. ``_empty_recovery_synthetic``,
           ``_empty_terminal_sentinel``, ``_thinking_prefill``). These are
@@ -394,6 +402,7 @@ class ChatCompletionsTransport(ProviderTransport):
                 or "timestamp" in msg  # #47868 — strict providers reject this
                 or "platform_message_id" in msg  # gateway dedup id (persistence-only)
                 or "api_content" in msg  # persist-what-you-send sidecar
+                or (msg.get("role") == "tool" and "name" in msg)
             ):
                 needs_sanitize = True
                 break
@@ -466,6 +475,10 @@ class ChatCompletionsTransport(ProviderTransport):
                 or "timestamp" in msg  # #47868 — leak into strict providers
                 or "platform_message_id" in msg  # gateway dedup id (persistence-only)
                 or "api_content" in msg  # persist-what-you-send sidecar
+                # ``name`` is schema-valid only on user/assistant messages;
+                # on tool results strict providers reject it (role-qualified
+                # strip — see docstring).
+                or (msg.get("role") == "tool" and "name" in msg)
             ):
                 out_msg = mutable_msg()
                 out_msg.pop("codex_reasoning_items", None)
@@ -475,6 +488,8 @@ class ChatCompletionsTransport(ProviderTransport):
                 out_msg.pop("timestamp", None)  # #47868 — leak into strict providers
                 out_msg.pop("platform_message_id", None)  # gateway dedup id
                 out_msg.pop("api_content", None)  # persist-what-you-send sidecar
+                if msg.get("role") == "tool":
+                    out_msg.pop("name", None)
 
 
             # Drop all Hermes-internal scaffolding markers (``_``-prefixed).
