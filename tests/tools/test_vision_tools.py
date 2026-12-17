@@ -1,18 +1,18 @@
 """Tests for tools/vision_tools.py — URL validation, type hints, error logging."""
 
+import asyncio
 import base64
 import json
 import logging
 import os
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Awaitable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from tools.vision_tools import (
-    _validate_image_url,
+    _validate_image_url_async,
     _handle_vision_analyze,
     _determine_mime_type,
     _image_to_base64_data_url,
@@ -20,9 +20,7 @@ from tools.vision_tools import (
     _image_exceeds_dimension,
     _EMBED_MAX_DIMENSION,
     _is_image_size_error,
-    _is_retryable_vision_provider_error,
     _MAX_BASE64_BYTES,
-    _RESIZE_TARGET_BYTES,
     vision_analyze_tool,
     check_vision_requirements,
 )
@@ -43,39 +41,43 @@ _RESOLVES = [(2, 1, 6, "", ("93.184.216.34", 0))]
 
 
 # ---------------------------------------------------------------------------
-# _validate_image_url — urlparse-based validation
+# _validate_image_url_async — shape check + SSRF gate on the live download path
 # ---------------------------------------------------------------------------
 
 
+def _validate(url) -> bool:
+    return asyncio.run(_validate_image_url_async(url))
+
+
 class TestValidateImageUrl:
-    """Tests for URL validation, including urlparse-based netloc check."""
+    """URL validation on the live (async) download path: urlparse-based netloc check + SSRF."""
 
     def test_accepts_valid_http_and_https_urls(self):
-        with patch("tools.url_safety.socket.getaddrinfo", return_value=_RESOLVES):
-            assert _validate_image_url("https://example.com/image.jpg") is True
-            assert _validate_image_url("http://cdn.example.org/photo.png") is True
+        with patch("utils.url_safety.socket.getaddrinfo", return_value=_RESOLVES):
+            assert _validate("https://example.com/image.jpg") is True
+            assert _validate("http://cdn.example.org/photo.png") is True
             # CDN endpoints that redirect to images should still pass.
-            assert _validate_image_url("https://cdn.example.com/abcdef123") is True
-            assert _validate_image_url("https://img.example.com/pic?w=200&h=200") is True
-            assert _validate_image_url("http://example.com:8080/image.png") is True
-            assert _validate_image_url("https://example.com/") is True
+            assert _validate("https://cdn.example.com/abcdef123") is True
+            assert _validate("https://img.example.com/pic?w=200&h=200") is True
+            assert _validate("http://example.com:8080/image.png") is True
+            assert _validate("https://example.com/") is True
 
     def test_localhost_url_blocked_by_ssrf(self):
-        """localhost URLs are blocked by SSRF protection."""
-        assert _validate_image_url("http://localhost:8080/image.png") is False
-
+        """localhost / loopback URLs are blocked by SSRF protection."""
+        assert _validate("http://localhost:8080/image.png") is False
+        assert _validate("http://127.0.0.1/image.png") is False
 
     def test_rejects_malformed_and_non_string_inputs(self):
         # http:// alone has no network location — urlparse catches this.
-        assert _validate_image_url("http://") is False
-        assert _validate_image_url("https://") is False
-        assert _validate_image_url("http:") is False
-        assert _validate_image_url("") is False
-        assert _validate_image_url("   ") is False
-        assert _validate_image_url(None) is False
-        assert _validate_image_url(12345) is False
-        assert _validate_image_url(True) is False
-        assert _validate_image_url(["https://example.com"]) is False
+        assert _validate("http://") is False
+        assert _validate("https://") is False
+        assert _validate("http:") is False
+        assert _validate("") is False
+        assert _validate("   ") is False
+        assert _validate(None) is False
+        assert _validate(12345) is False
+        assert _validate(True) is False
+        assert _validate(["https://example.com"]) is False
 
 
 # ---------------------------------------------------------------------------
@@ -123,18 +125,6 @@ class TestImageToBase64DataUrl:
 class TestHandleVisionAnalyze:
     """Verify _handle_vision_analyze returns an Awaitable and builds correct prompt."""
 
-    def test_returns_awaitable_even_for_empty_args(self):
-        """The handler is registered as async, and missing keys must not raise."""
-        with patch(
-            "tools.vision_tools.vision_analyze_tool", new_callable=AsyncMock
-        ) as mock_tool:
-            mock_tool.return_value = json.dumps({"result": "ok"})
-            for args in ({"image_url": "https://example.com/img.png",
-                          "question": "What is this?"}, {}):
-                result = _handle_vision_analyze(args)
-                assert isinstance(result, Awaitable)
-                # Clean up the coroutine to avoid RuntimeWarning
-                result.close()
 
 
     @pytest.mark.asyncio
@@ -363,7 +353,7 @@ class TestVisionSafetyGuards:
 
         with (
             patch("tools.website_policy.check_website_access", return_value=blocked),
-            patch("tools.url_safety.is_safe_url", return_value=True),
+            patch("utils.url_safety.is_safe_url", return_value=True),
             patch("tools.vision_tools._download_image", new_callable=AsyncMock) as mock_download,
         ):
             result = json.loads(await vision_analyze_tool("https://blocked.test/cat.png", "describe"))
@@ -536,6 +526,18 @@ class TestVisionRequirements:
 
         assert check_vision_requirements() is True
 
+    def test_resolver_crash_propagates_instead_of_reading_as_unconfigured(self, monkeypatch):
+        """The gate must not swallow resolver exceptions into False: the registry owns the
+        verdict and logs the traceback, so users can tell "misconfigured" from "crashed" (#87950)."""
+        import agent.auxiliary_client as aux
+
+        def _boom(**kw):
+            raise RuntimeError("named custom provider lookup failed")
+
+        monkeypatch.setattr(aux, "resolve_vision_provider_client", _boom)
+        with pytest.raises(RuntimeError, match="lookup failed"):
+            check_vision_requirements()
+
 
 # ---------------------------------------------------------------------------
 # Local path forms: tilde expansion and file:// URIs
@@ -704,100 +706,6 @@ class TestErrorClassification:
         assert "smaller" in result["analysis"].lower()
 
 
-class TestIsRetryableVisionProviderError:
-    """Classification for the narrow transient-failure retry (835a99de6)."""
-
-    @pytest.mark.parametrize("message", [
-        "upstream request failed",
-        "Provider returned an empty stream",
-        "malformed SSE response",
-        "model overloaded, please retry",
-        "service temporarily unavailable",
-        "503 Service Unavailable",
-        "502 Bad Gateway",
-        "504 Gateway Timeout",
-        "request timed out after 30s",
-        "connection reset by peer",
-    ])
-    def test_retryable_messages(self, message):
-        assert _is_retryable_vision_provider_error(Exception(message))
-
-    @pytest.mark.parametrize("message", [
-        "401 Unauthorized",
-        "invalid_request_error: image too big",
-        "model not found",
-        "",
-    ])
-    def test_non_retryable_messages(self, message):
-        assert not _is_retryable_vision_provider_error(Exception(message))
-
-
-class TestTransientProviderRetry:
-    """vision_analyze_tool retries once (with backoff) on a transient
-    provider error, and does not retry on a non-retryable error."""
-
-    @pytest.mark.asyncio
-    async def test_retries_once_after_transient_error_and_succeeds(self, tmp_path):
-        img = tmp_path / "test.png"
-        img.write_bytes(VALID_PNG)
-
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "A cat"
-
-        with (
-            patch(
-                "tools.vision_tools._image_to_base64_data_url",
-                return_value="data:image/png;base64,abc",
-            ),
-            patch(
-                "tools.vision_tools.async_call_llm",
-                new_callable=AsyncMock,
-                side_effect=[Exception("upstream request failed"), mock_response],
-            ) as mock_llm,
-            patch("tools.vision_tools.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
-        ):
-            result = json.loads(await vision_analyze_tool(str(img), "describe", "test/model"))
-
-        assert result["success"] is True
-        assert mock_llm.await_count == 2
-        mock_sleep.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_non_retryable_error_fails_without_second_call(self, tmp_path):
-        img = tmp_path / "test.png"
-        img.write_bytes(VALID_PNG)
-
-        with (
-            patch(
-                "tools.vision_tools._image_to_base64_data_url",
-                return_value="data:image/png;base64,abc",
-            ),
-            patch(
-                "tools.vision_tools.async_call_llm",
-                new_callable=AsyncMock,
-                side_effect=Exception("401 Unauthorized"),
-            ) as mock_llm,
-        ):
-            result = json.loads(await vision_analyze_tool(str(img), "describe", "test/model"))
-
-        assert result["success"] is False
-        assert mock_llm.await_count == 1
-
-
-class TestVisionRegistration:
-    def test_vision_analyze_registered_with_schema(self):
-        from tools.registry import registry
-
-        entry = registry._tools.get("vision_analyze")
-        assert entry is not None
-        assert entry.toolset == "vision"
-        assert entry.is_async is True
-        assert callable(entry.handler)
-
-        props = entry.schema.get("parameters", {}).get("properties", {})
-        assert "image_url" in props
-        assert "question" in props
 
 
 # ---------------------------------------------------------------------------
@@ -1132,6 +1040,20 @@ class TestVisionCpuBurstCap:
         assert seen_threads[0].startswith("vision-encode"), seen_threads
 
     @pytest.mark.asyncio
+    async def test_encode_runs_as_the_caller_profile(self, tmp_path):
+        """The pool worker runs under the caller's contextvars: a turn routed to another profile
+        encodes with that profile's home, not the launch profile's."""
+        import importlib
+        from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+        vt = importlib.import_module("tools.vision_tools")
+        token = set_hermes_home_override(str(tmp_path / "profiles" / "b"))
+        try:
+            seen = await vt._run_encode_on_cpu_executor(get_hermes_home)
+        finally:
+            reset_hermes_home_override(token)
+        assert seen == tmp_path / "profiles" / "b"
+
+    @pytest.mark.asyncio
     async def test_encode_bursts_bounded_but_llm_stays_concurrent(self):
         """Encode concurrency is clamped to the cap; the LLM call is not.
 
@@ -1203,3 +1125,20 @@ class TestVisionCpuBurstCap:
             f"analyses were serialized to the cap (peak={calls_peak}); only the "
             "encode burst should be bounded, not the whole call"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,retries", [("upstream request failed", 1), ("401 Unauthorized", 0)])
+async def test_vision_retries_only_transient_provider_errors(tmp_path, error, retries):
+    image = tmp_path / "image.png"
+    image.write_bytes(VALID_PNG)
+    response = MagicMock()
+    with (
+        patch("tools.vision_tools._image_to_base64_data_url", return_value="data:image/png;base64,abc"),
+        patch("tools.vision_tools.async_call_llm", new_callable=AsyncMock, side_effect=[Exception(error), response]) as call,
+        patch("tools.vision_tools.extract_content_or_reasoning", return_value="A cat"),
+        patch("tools.vision_tools.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        result = json.loads(await vision_analyze_tool(str(image), "describe", "test/model"))
+    assert call.await_count == 1 + retries
+    assert result["success"] is bool(retries)

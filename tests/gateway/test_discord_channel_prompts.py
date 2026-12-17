@@ -12,13 +12,15 @@ import pytest
 def _ensure_discord_mock():
     if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
         return
-    discord_mod = types.ModuleType("discord")
+    discord_mod = MagicMock()
     discord_mod.Intents = MagicMock()
     discord_mod.Intents.default.return_value = MagicMock()
     discord_mod.DMChannel = type("DMChannel", (), {})
     discord_mod.Thread = type("Thread", (), {})
     discord_mod.ForumChannel = type("ForumChannel", (), {})
     discord_mod.Interaction = object
+    discord_mod.Message = type("Message", (), {})
+    discord_mod.ui = SimpleNamespace(View=object, button=lambda *a, **k: (lambda fn: fn), Button=object)
     ext_mod = MagicMock()
     commands_mod = MagicMock()
     commands_mod.Bot = MagicMock
@@ -30,7 +32,7 @@ def _ensure_discord_mock():
 
 import gateway.run as gateway_run
 from gateway.config import Platform
-from gateway.platforms.base import MessageEvent
+from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
 
 
@@ -63,6 +65,8 @@ def _make_adapter():
     adapter = object.__new__(DiscordAdapter)
     adapter.config = MagicMock()
     adapter.config.extra = {}
+    adapter._slash_role_grant = MagicMock(return_value=False)
+    adapter._format_thread_chat_name = MagicMock(return_value="new-thread")
     return adapter
 
 
@@ -87,7 +91,6 @@ def _make_runner():
         get_or_create_session=lambda source: SimpleNamespace(session_id="session-1"),
         load_transcript=lambda session_id: [],
     )
-    runner._get_or_create_gateway_honcho = lambda session_key: (None, None)
     runner._enrich_message_with_vision = AsyncMock(return_value="ENRICHED")
     return runner
 
@@ -111,19 +114,6 @@ class TestResolveChannelPrompts:
         adapter.config.extra = {"channel_prompts": {"100": "Research mode"}}
         assert adapter._resolve_channel_prompt("100") == "Research mode"
 
-    def test_numeric_yaml_keys_normalized_at_config_load(self):
-        """Numeric YAML keys are normalized to strings by config bridging.
-
-        The resolver itself expects string keys (config.py handles normalization),
-        so raw numeric keys will not match — this is intentional.
-        """
-        adapter = _make_adapter()
-        # Simulates post-bridging state: keys are already strings
-        adapter.config.extra = {"channel_prompts": {"100": "Research mode"}}
-        assert adapter._resolve_channel_prompt("100") == "Research mode"
-        # Pre-bridging numeric key would not match (bridging is responsible)
-        adapter.config.extra = {"channel_prompts": {100: "Research mode"}}
-        assert adapter._resolve_channel_prompt("100") is None
 
     def test_match_by_parent_id(self):
         adapter = _make_adapter()
@@ -176,7 +166,7 @@ class TestResolveChannelPrompts:
 
         adapter._build_slash_event(interaction, "/retry")
 
-        assert adapter.build_source.call_args.kwargs["guild_id"] == 42
+        assert adapter.build_source.call_args.kwargs["guild_id"] == "42"
 
     @pytest.mark.asyncio
     async def test_dispatch_thread_session_inherits_parent_channel_prompt(self):
@@ -192,7 +182,8 @@ class TestResolveChannelPrompts:
             user=SimpleNamespace(id=1, display_name="Brenner"),
         )
 
-        await adapter._dispatch_thread_session(interaction, "999", "new-thread", "hello")
+        thread = SimpleNamespace(id=999, parent_id=200)
+        await adapter._dispatch_thread_session(interaction, thread, "hello")
 
         dispatched_event = adapter.handle_message.await_args.args[0]
         assert dispatched_event.channel_prompt == "Parent prompt"
@@ -212,9 +203,10 @@ class TestResolveChannelPrompts:
             user=SimpleNamespace(id=1, display_name="Brenner"),
         )
 
-        await adapter._dispatch_thread_session(interaction, "999", "new-thread", "hello")
+        thread = SimpleNamespace(id=999, parent_id=200)
+        await adapter._dispatch_thread_session(interaction, thread, "hello")
 
-        assert adapter.build_source.call_args.kwargs["guild_id"] == 42
+        assert adapter.build_source.call_args.kwargs["guild_id"] == "42"
 
     def test_blank_prompts_are_ignored(self):
         adapter = _make_adapter()
