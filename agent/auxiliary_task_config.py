@@ -11,7 +11,9 @@ import contextlib
 import logging
 import re
 from contextvars import ContextVar
-from typing import Any, Dict
+from typing import Any, Callable, Dict
+
+from utils.booleans import parse_bool
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +46,7 @@ def authoritative_auxiliary_task(task: str | None) -> str:
 
 
 def _resolve_fallback_chain_entry(
-    task: str | None, fb_label: str, get_task_config: Any,
+    task: str | None, fb_label: str, get_task_config: Callable[[str], dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Resolve the ``fallback_chain`` entry a ``fallback_chain[<i>](<provider>)`` label points at,
     or None when the label is not a configured-chain candidate or the index no longer resolves.
@@ -55,7 +57,7 @@ def _resolve_fallback_chain_entry(
     if not m:
         return None
     try:
-        chain = (get_task_config(task) or {}).get("fallback_chain")
+        chain = get_task_config(task).get("fallback_chain")
         entry = chain[int(m.group(1))] if isinstance(chain, list) else None
     except Exception:  # health: allow BLE001 -- malformed fallback chain entry keeps the label-only route
         return None
@@ -75,7 +77,6 @@ def main_fallback_allowed(task: str | None, task_config: dict[str, Any] | None =
             return True
     if not isinstance(task_config, dict):
         return True
-    from utils.booleans import parse_bool
     return parse_bool(task_config.get("fallback_to_main"), default=True)
 
 

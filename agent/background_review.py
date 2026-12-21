@@ -18,6 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from agent.auxiliary_task_config import main_fallback_allowed
 from agent.i18n import t
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
 from agent.thread_scoped_output import thread_scoped_silence
@@ -329,11 +330,16 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
         return True, {}
 
 
+class ReviewRouteUnavailable(RuntimeError):
+    """The configured review route could not be resolved and main-model fallback is disallowed."""
+
+
 def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Resolve provider/model/credentials for the review fork. Default (auto / unset / same as
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
     downgrade applied). When ``auxiliary.background_review.{provider,model}`` names a different
-    concrete model, resolve that runtime and set ``routed=True``."""
+    concrete model, resolve that runtime and set ``routed=True``. A resolution failure falls back to
+    the parent only when ``fallback_to_main`` allows it; otherwise raises ReviewRouteUnavailable."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
     parent = {
@@ -366,8 +372,36 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
             "args": list(rp.get("args") or []), "routed": True,
         }
     except Exception as e:
-        _warn_review_routing_fallback(agent, task_provider, task_model, e)
-        return parent
+        if main_fallback_allowed("background_review", task):
+            _warn_review_routing_fallback(agent, task_provider, task_model, e)
+            return parent
+        _warn_review_routing_unavailable(agent, task_provider, task_model, e)
+        raise ReviewRouteUnavailable(
+            f"auxiliary.background_review {task_provider}/{task_model} could not be resolved: {e}"
+        ) from e
+
+
+def _warn_review_routing_unavailable(
+    agent: Any, task_provider: str, task_model: str, error: Exception
+) -> None:
+    """The configured review route failed and ``fallback_to_main`` is false: defer the review,
+    log the reason, and surface it once per agent on the user-visible warning rail."""
+    error_line = str(error).splitlines()[0] if str(error) else ""
+    logger.warning(
+        "auxiliary.background_review.provider=%r (model %r) could not be resolved: %s — background "
+        "reviews deferred (fallback_to_main=false); not falling back to the main model %s/%s.",
+        task_provider, task_model, error_line, agent.provider, agent.model)
+    if getattr(agent, "_warned_bg_review_routing_unavailable", False):
+        return
+    agent._warned_bg_review_routing_unavailable = True
+    emit = getattr(agent, "_emit_warning", None)
+    if callable(emit):
+        with suppress(Exception):
+            emit(
+                f"⚠ auxiliary.background_review.provider='{task_provider}' (model '{task_model}') could "
+                f"not be routed ({error_line}); background review deferred — not falling back to "
+                f"{agent.provider}/{agent.model}"
+            )
 
 
 def _warn_review_routing_fallback(agent: Any, task_provider: str, task_model: str, error: Exception) -> None:
@@ -1456,6 +1490,10 @@ def _review_user_message(review_agent: Any, text: str, media: Optional[list[tupl
     return [{"type": "text", "text": f"{text}{media.hints}"}, *media.parts]
 
 
+class ReviewRunFailed(RuntimeError):
+    """A routed review run failed without producing a review (deferred, never substituted)."""
+
+
 def _run_review_fork(
     agent: Any, messages_snapshot: list[dict], prompt: str, task_cfg: Optional[dict[str, Any]],
     review_run: Optional[_BackgroundReviewRun], st: _ReviewForkState, review_memory: bool = False,
@@ -1524,6 +1562,18 @@ def _run_review_fork(
             )
             if review_run is not None and isinstance(result, dict) and result.get("completed"):
                 review_run.examined = True
+            elif (
+                _routed
+                and isinstance(result, dict)
+                and result.get("failed")
+                and not result.get("interrupted")
+                and not main_fallback_allowed("background_review", _background_review_task_config(task_cfg))
+            ):
+                # Opted out of main-model fallback: this failure is deferred and surfaced on the
+                # warning rail instead of being silently treated as a review that found nothing.
+                raise ReviewRunFailed(
+                    str(result.get("error") or result.get("final_response") or "background review failed")
+                )
     finally:
         clear_thread_tool_whitelist()
         # Attribute usage to the PARENT session. Snapshot BEFORE unregister/close so counters
@@ -1568,15 +1618,24 @@ def _run_review_in_thread(
     # A client that can't carry Hermes tool calls back would spawn a fork that cannot write
     # anything. Checked BEFORE the thread-scoped silence so the warning is not swallowed; cheap
     # check first so the normal path never resolves the runtime twice.
-    if not _parent_can_emit_tool_calls(agent) and not _resolve_review_runtime(agent, task_cfg).get("routed"):
-        logger.warning(
-            "Background review skipped: provider %r cannot emit Hermes tool calls, "
-            "so the review fork could not write memories or skills. Set "
-            "auxiliary.background_review.{provider,model} to route the review to a normal model.",
-            getattr(agent, "provider", "?"),
-        )
-        _set_thread_approval_callback(None)
-        return
+    if not _parent_can_emit_tool_calls(agent):
+        try:
+            routed = _resolve_review_runtime(agent, task_cfg).get("routed")
+        except ReviewRouteUnavailable:
+            # The warning was already emitted by _resolve_review_runtime; defer the review.
+            _set_thread_approval_callback(None)
+            finish_background_review_run(agent, review_run)
+            return
+        if not routed:
+            logger.warning(
+                "Background review skipped: provider %r cannot emit Hermes tool calls, "
+                "so the review fork could not write memories or skills. Set "
+                "auxiliary.background_review.{provider,model} to route the review to a normal model.",
+                getattr(agent, "provider", "?"),
+            )
+            _set_thread_approval_callback(None)
+            finish_background_review_run(agent, review_run)
+            return
     st = _ReviewForkState()
     # The gateway's stop may close the parent's handle while the review runs: the fork records its usage through its
     # own reference on the same store, released when the fork finishes.
@@ -1624,6 +1683,10 @@ def _run_review_in_thread(
         _log_review_completion(st.review_usage, _classify_review_result(actions))
         if actions:
             _publish_review_summary(agent, actions)
+    except ReviewRouteUnavailable as e:
+        logger.warning("Background memory/skill review deferred: %s", e)
+        if st.review_usage:
+            _log_review_completion(st.review_usage, "error")
     except Exception as e:
         logger.warning("Background memory/skill review failed: %s", e)
         if st.review_usage:
@@ -1692,6 +1755,8 @@ __all__ = [
     "PreparedReviewMedia",
     "ReviewMediaUnavailable",
     "ReviewMediaUnsupported",
+    "ReviewRouteUnavailable",
+    "ReviewRunFailed",
     "build_memory_write_metadata",
     "check_review_media",
     "load_background_review_settings",

@@ -323,3 +323,26 @@ def test_compression_fallback_to_main_true_still_retries_primary_summary():
     assert summary is not None and "main summary" in summary
     assert mock_call.call_count == 2
     assert mock_call.call_args_list[1].kwargs.get("model") == "main-model"
+
+
+def test_parse_bool_is_imported_at_module_level():
+    from agent import auxiliary_task_config as atc
+    from utils.booleans import parse_bool
+
+    assert atc.parse_bool is parse_bool
+
+
+def test_resolve_fallback_chain_entry_reads_chain_through_the_callers_reader():
+    from agent.auxiliary_task_config import _resolve_fallback_chain_entry
+
+    tasks = []
+
+    def reader(task):
+        tasks.append(task)
+        return {"fallback_chain": [{"provider": "openrouter", "model": "vendor/fallback"}]}
+
+    entry = _resolve_fallback_chain_entry("title_generation", "fallback_chain[0](openrouter)", reader)
+
+    assert entry == {"provider": "openrouter", "model": "vendor/fallback"}
+    assert tasks == ["title_generation"]
+    assert _resolve_fallback_chain_entry("title_generation", "fallback_chain[1](openrouter)", reader) is None
