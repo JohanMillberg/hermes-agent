@@ -88,6 +88,29 @@ def test_explicit_route_fallback_never_calls_main_model_when_opted_out(error):
     assert primary.chat.completions.create.call_count == 1
 
 
+@pytest.mark.parametrize("value, expected", [
+    (None, True),
+    ("", True),
+    ("   ", True),
+    ("maybe", True),
+    (True, True),
+    ("true", True),
+    ("yes", True),
+    ("on", True),
+    (1, True),
+    (False, False),
+    ("false", False),
+    ("no", False),
+    ("off", False),
+    ("0", False),
+    (0, False),
+])
+def test_main_fallback_allowed_parses_recognized_tokens_and_stays_permissive_on_malformed(value, expected):
+    from agent.auxiliary_task_config import main_fallback_allowed
+
+    assert main_fallback_allowed("title_generation", {"fallback_to_main": value}) is expected
+
+
 def test_main_fallback_chain_honors_opt_out():
     from agent import auxiliary_client as aux
 

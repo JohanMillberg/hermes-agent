@@ -5978,7 +5978,11 @@ _COMPRESSION_TIMEOUT_FLOOR_SECONDS = 300.0
 
 # Read-time resolution of auxiliary.<task> (plugin defaults, inherit_from) lives in its own module;
 # re-exported here because callers and tests reach it as agent.auxiliary_client._get_auxiliary_task_config.
-from agent.auxiliary_task_config import _fallback_chain_entry, _get_auxiliary_task_config, main_fallback_allowed
+from agent.auxiliary_task_config import _get_auxiliary_task_config, _resolve_fallback_chain_entry, main_fallback_allowed
+
+
+def _fallback_chain_entry(task: Optional[str], fb_label: str) -> Optional[dict[str, Any]]:
+    return _resolve_fallback_chain_entry(task, fb_label, _get_auxiliary_task_config)
 
 
 def _task_allows_main_fallback(task: Optional[str]) -> bool:
