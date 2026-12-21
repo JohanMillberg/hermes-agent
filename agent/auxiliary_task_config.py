@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 from contextvars import ContextVar
 from typing import Any, Dict
 
@@ -40,6 +41,39 @@ class AuthoritativeAuxiliaryTask(str):
 
 def authoritative_auxiliary_task(task: str | None) -> str:
     return task if isinstance(task, AuthoritativeAuxiliaryTask) else AuthoritativeAuxiliaryTask(str(task or ""))
+
+
+def _fallback_chain_entry(task: str | None, fb_label: str) -> dict[str, Any] | None:
+    """Resolve the ``fallback_chain`` entry a ``fallback_chain[<i>](<provider>)`` label points at,
+    or None when the label is not a configured-chain candidate or the index no longer resolves."""
+    if not task or not fb_label:
+        return None
+    m = re.match(r"fallback_chain\[(\d+)\]", fb_label)
+    if not m:
+        return None
+    try:
+        chain = _get_auxiliary_task_config(task).get("fallback_chain")
+        entry = chain[int(m.group(1))] if isinstance(chain, list) else None
+    except Exception:
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def main_fallback_allowed(task: str | None, task_config: dict[str, Any] | None = None) -> bool:
+    """Whether ``auxiliary.<task>.fallback_to_main`` permits falling back to the main model/provider
+    or discovery chain. Absent/true keeps the default ladders; unreadable config stays permissive."""
+    if not task:
+        return True
+    if task_config is None:
+        try:
+            task_config = _get_auxiliary_task_config(task)
+        except Exception:  # health: allow BLE001 -- config read failure keeps the default fallback
+            return True
+    value = task_config.get("fallback_to_main") if isinstance(task_config, dict) else None
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return True
+    from utils import is_truthy_value
+    return is_truthy_value(value, default=True)
 
 
 def _get_auxiliary_task_config(task: str, _seen: frozenset = frozenset()) -> dict[str, Any]:

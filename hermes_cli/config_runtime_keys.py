@@ -94,6 +94,11 @@ def _active_manifests() -> Iterator:
         yield memory
 
 
+def _is_aux_task_policy_key(parts: list[str]) -> bool:
+    """``auxiliary.<task>.fallback_to_main`` is read for every built-in and plugin auxiliary task."""
+    return len(parts) == 3 and parts[0] == "auxiliary" and parts[2] == "fallback_to_main"
+
+
 def plugin_declared_config_keys() -> frozenset[str]:
     """``config_keys`` declared by active plugins, minus paths DEFAULT_CONFIG already defines."""
     keys = set()
@@ -115,7 +120,7 @@ def is_runtime_read_key(parts: list[str]) -> bool:
     from hermes_cli.moa_config import is_preset_field_path
     from tools.tool_backend_helpers import selection_config_keys
 
-    if is_preset_field_path(parts):
+    if is_preset_field_path(parts) or _is_aux_task_policy_key(parts):
         return True
     dotted = ".".join(parts)
     if dotted in selection_config_keys() or _covered(dotted, CORE_RUNTIME_KEYS):

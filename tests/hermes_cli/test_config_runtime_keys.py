@@ -156,6 +156,16 @@ def test_computer_use_backend_set_is_what_the_selector_reads(hermes_home, capsys
     assert configured_backend_name() == "widget-driver"
 
 
+def test_auxiliary_task_fallback_to_main_set_is_silent(hermes_home, capsys):
+    from hermes_cli.config import load_config
+
+    assert not _set_notice("auxiliary.compression.fallback_to_main", "false", capsys)
+    assert not _set_notice("auxiliary.workout_processing.fallback_to_main", "false", capsys)
+    cfg = load_config()
+    assert cfg["auxiliary"]["compression"]["fallback_to_main"] is False
+    assert cfg["auxiliary"]["workout_processing"]["fallback_to_main"] is False
+
+
 def test_plugin_config_keys_count_only_while_the_plugin_is_enabled(hermes_home, capsys):
     _plugin(hermes_home / "plugins", "widget-plugin", ["display.widget"])
 

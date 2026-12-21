@@ -239,3 +239,30 @@ def test_inheritance_cycle_does_not_recurse(aux_home, patched_manager, caplog):
     with caplog.at_level(logging.WARNING, logger="agent.auxiliary_task_config"):
         assert resolve("plug_a")["timeout"] == 90
     assert "circular inherit_from" in caplog.text
+
+
+def test_plugin_task_fallback_to_main_opt_out_from_operator_config(aux_home, patched_manager):
+    from agent.auxiliary_task_config import main_fallback_allowed
+
+    _register(patched_manager, "workout_processing",
+              defaults={"provider": "opencode-go", "model": "deepseek-v4.1-flash"})
+    assert main_fallback_allowed("workout_processing") is True
+
+    _set_aux(workout_processing={"provider": "opencode-go", "model": "deepseek-v4.1-flash",
+                                 "fallback_to_main": False})
+    assert main_fallback_allowed("workout_processing") is False
+
+    _set_aux(workout_processing={"provider": "opencode-go", "model": "deepseek-v4.1-flash",
+                                 "fallback_to_main": True})
+    assert main_fallback_allowed("workout_processing") is True
+
+
+def test_plugin_task_fallback_to_main_default_is_overridable(aux_home, patched_manager):
+    from agent.auxiliary_task_config import main_fallback_allowed
+
+    _register(patched_manager, "training_plan_review",
+              defaults={"provider": "opencode-go", "model": "gemini-4-argon", "fallback_to_main": False})
+    assert main_fallback_allowed("training_plan_review") is False
+
+    _set_aux(training_plan_review={"fallback_to_main": True})
+    assert main_fallback_allowed("training_plan_review") is True
