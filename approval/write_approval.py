@@ -65,15 +65,21 @@ def _normalize_enabled(value: Any) -> bool:
 
 # --- Pending store (file-backed) ---
 
-def _pending_path(subsystem: str, pending_id: str, scope: str = "") -> Path:
+def _pending_dir(subsystem: str, scope: str = "") -> Path:
     directory = get_hermes_home() / "pending" / subsystem
     if scope and subsystem == MEMORY:
         directory = directory / ("scope-" + scope.replace("/", "_").replace("\\", "_"))
-    return directory / f"{pending_id}.json"
+    return directory
+
+
+def _pending_path(subsystem: str, pending_id: str, scope: str = "") -> Path:
+    if not isinstance(pending_id, str) or not re.fullmatch(r"[0-9a-f]{8}", pending_id):
+        raise ValueError("Invalid pending write id")
+    return _pending_dir(subsystem, scope) / f"{pending_id}.json"
 
 
 def _pending_files(subsystem: str, scope: str = "") -> list:
-    d = _pending_path(subsystem, "", scope).parent
+    d = _pending_dir(subsystem, scope)
     return list(d.glob("*.json")) if d.exists() else []
 
 
@@ -99,12 +105,10 @@ def list_pending(subsystem: str, scope: str = "") -> list[dict[str, Any]]:
     """Return all pending records for ``subsystem``, oldest first."""
     records: list[dict[str, Any]] = []
     for p in _pending_files(subsystem, scope):
-        try:
-            record = json.loads(p.read_text(encoding="utf-8-sig"))
-            if not isinstance(record, dict):
-                raise ValueError(f"expected a JSON object, got {type(record).__name__}")
+        record = get_pending(subsystem, p.stem, scope)
+        if record is not None:
             records.append(record)
-        except Exception:
+        else:
             logger.warning("Skipping unreadable pending record: %s", p)
     records.sort(key=lambda r: r.get("created_at", 0))
     return records
@@ -112,26 +116,19 @@ def list_pending(subsystem: str, scope: str = "") -> list[dict[str, Any]]:
 
 def get_pending(subsystem: str, pending_id: str, scope: str = "") -> Optional[dict[str, Any]]:
     """Return a single pending record by id, or None."""
-    if scope and (len(pending_id) != 8 or any(c not in "0123456789abcdef" for c in pending_id)):
-        return None
-    path = _pending_path(subsystem, pending_id, scope)
-    if not path.exists():
-        return None
     try:
+        path = _pending_path(subsystem, pending_id, scope)
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else None
+        return data if isinstance(data, dict) and data.get("id") == pending_id else None
     except Exception:
         return None
 
 
 def discard_pending(subsystem: str, pending_id: str, scope: str = "") -> bool:
-    """Delete a pending record. Returns True if it existed."""
+    """Delete a matching pending record. Return True on success."""
     try:
-        if scope and (len(pending_id) != 8 or any(c not in "0123456789abcdef" for c in pending_id)):
-            return False
-        path = _pending_path(subsystem, pending_id, scope)
-        if path.exists():
-            path.unlink()
+        if get_pending(subsystem, pending_id, scope) is not None:
+            _pending_path(subsystem, pending_id, scope).unlink()
             return True
     except Exception as e:  # pragma: no cover
         logger.error("Failed to discard pending %s/%s: %s", subsystem, pending_id, e)
@@ -140,7 +137,7 @@ def discard_pending(subsystem: str, pending_id: str, scope: str = "") -> bool:
 
 def pending_count(subsystem: str) -> int:
     """Cheap count of pending records (for notification badges)."""
-    d = _pending_path(subsystem, "").parent
+    d = _pending_dir(subsystem)
     if not d.exists():
         return 0
     with suppress(Exception):
@@ -202,7 +199,7 @@ def _staged(subsystem: str) -> GateDecision:
     if _slash_review_surface():
         where = f"review with {command}"
     else:
-        where = (f"pending records live in {_pending_path(subsystem, '').parent} "
+        where = (f"pending records live in {_pending_dir(subsystem)} "
                  f"(review from an interactive CLI session with {command})")
     return GateDecision(stage=True, message=(f"Staged for approval ({subsystem}.write_approval is on). "
                                              f"Not yet saved — {where}."))
