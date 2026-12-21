@@ -318,7 +318,9 @@ auxiliary:
 
 Plugins may supply provider/model registration defaults for their own
 tasks. Operator configuration in `auxiliary.<task>` overrides those
-defaults and controls the deployment choice. A registered task is a
+defaults and controls the deployment choice; `auxiliary.<task>.fallback_to_main: false`
+keeps a routed plugin task off the main model/provider and discovery fallback
+paths (a plugin `defaults` block may set the same key). A registered task is a
 first-class slot on every model-assignment surface: the `hermes model` →
 *Configure auxiliary models* picker, the dashboard Models page, and Desktop
 Settings → Models → Auxiliary all list it (after the built-in tasks, under

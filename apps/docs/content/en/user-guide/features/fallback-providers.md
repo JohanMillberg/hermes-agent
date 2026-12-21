@@ -286,6 +286,7 @@ auxiliary:
   compression:
     provider: "auto"
     model: ""
+    fallback_to_main: true       # false = never fall back to the main model/provider or discovery
     fallback_chain:              # optional, task-specific fallback policy
       - provider: openrouter
         model: inclusionai/ring-2.6-1t:free
@@ -295,7 +296,7 @@ auxiliary:
     model: ""
 ```
 
-Every task above follows the same **provider / model / base_url** pattern. Each task can also declare its own `fallback_chain`; if omitted, `provider: auto` uses the top-level `fallback_providers` chain (the built-in discovery chain applies only when no main provider is selected).
+Every task above follows the same **provider / model / base_url** pattern. Each task can also declare its own `fallback_chain`; if omitted, `provider: auto` uses the top-level `fallback_providers` chain (the built-in discovery chain applies only when no main provider is selected). Set `auxiliary.<task>.fallback_to_main: false` to keep that task's capacity/timeout/payment/quarantine/discovery fallback from substituting the main model or another discovered provider; only its own `fallback_chain` remains, and a compression failure will not be retried on the main model.
 
 Context compression is configured under `auxiliary.compression`:
 
@@ -354,8 +355,10 @@ When you set an explicit auxiliary provider (e.g. `auxiliary.vision.provider: gl
 
 1. **Primary aux provider** — the one you configured (tried first, always)
 2. **`auxiliary.<task>.fallback_chain`** — your per-task override list, if you wrote one
-3. **Main agent provider + model** — last-resort safety net (always tried, even if you didn't write a chain)
+3. **Main agent provider + model** — last-resort safety net (tried even if you didn't write a chain, unless `auxiliary.<task>.fallback_to_main: false`)
 4. **Warn + re-raise** — if every layer fails, Hermes logs `Auxiliary <task>: ... all fallbacks exhausted` at WARNING level and re-raises the original error
+
+Set `auxiliary.<task>.fallback_to_main: false` (for a built-in or plugin-registered task) to stop step 3, the top-level `fallback_providers` chain and the discovery chain for that task. Its own `fallback_chain` still runs; without one the task raises its primary error. For `compression`, the opt-out also skips the one-shot main-model summary retry, so `compression.abort_on_summary_failure: true` preserves the transcript on a compression-model failure.
 
 Transient HTTP 429 rate limits (`Retry-After: ...`) are treated as request constraints, not capacity problems — they respect your explicit provider choice and do **not** trigger the fallback ladder. Only daily/monthly quota exhaustion, payment errors, and connection failures bypass the explicit-provider gate.
 
@@ -461,7 +464,7 @@ To keep fallback for a job, leave it unpinned and choose its model with `cron.mo
 |---------|-------------------|----------------|
 | Main agent model | `fallback_providers` in config.yaml — per-turn failover on errors (primary restored each turn) | `fallback_providers:` (top-level list) |
 | Auxiliary tasks (any) — auto users | Full auto-detection chain (main agent model first, then provider chain) on capacity errors | `auxiliary.<task>.provider: auto` |
-| Auxiliary tasks (any) — explicit provider | `fallback_chain` (if set) → main agent model → warn + raise, on capacity errors; auth errors (401) walk `fallback_chain` only | `auxiliary.<task>.fallback_chain` |
+| Auxiliary tasks (any) — explicit provider | `fallback_chain` (if set) → main agent model (unless `fallback_to_main: false`) → warn + raise, on capacity errors; auth errors (401) walk `fallback_chain` only | `auxiliary.<task>.fallback_chain` / `auxiliary.<task>.fallback_to_main` |
 | Vision | Layered (see above) + internal OpenRouter retry | `auxiliary.vision` |
 | Context compression | Layered (see above); degrades to no-summary if all layers unavailable | `auxiliary.compression` |
 | MCP helpers | Layered (see above) | `auxiliary.mcp` |
