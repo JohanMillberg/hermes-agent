@@ -8,6 +8,7 @@ import pytest
 import gateway.run  # import-time checkout probes run at collection
 from gateway.config import Platform, PlatformConfig
 from gateway.plugin_periodic import PluginPeriodicScheduler
+from gateway.run_shutdown import GatewayShutdownMixin
 from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
 from plugins.platforms.discord import adapter as discord_adapter
 from plugins.platforms.discord.adapter import DiscordAdapter
@@ -196,3 +197,20 @@ def test_hosted_plugins_are_told_these_surfaces_are_unavailable():
     from hermes_cli.plugin_isolation import HOST_UNSUPPORTED_CTX_METHODS
     assert {"register_private_input", "offer_private_input", "aoffer_private_input", "asend_dm",
             "register_periodic_task"} <= set(HOST_UNSUPPORTED_CTX_METHODS)
+
+
+def test_shutdown_refuses_new_turns_while_periodic_tasks_get_their_grace():
+    seen = []
+
+    class _Stop(Exception):
+        pass
+
+    async def stop_services():
+        seen.append(runner._draining)
+        raise _Stop
+
+    runner = SimpleNamespace(_restart_requested=False, _running=True, _draining=False,
+                             _stop_plugin_services=stop_services)
+    with pytest.raises(_Stop):
+        asyncio.run(GatewayShutdownMixin._stop_begin_teardown(runner, SimpleNamespace()))
+    assert seen == [True]

@@ -77,7 +77,7 @@ class _FakeGateway:
     def _update_runtime_status(self, *_a, **_kw):
         pass
 
-    def _clear_plugin_message_injector(self):
+    async def _stop_plugin_services(self):
         pass
 
     async def _run_in_executor_with_context(self, func, *args):
