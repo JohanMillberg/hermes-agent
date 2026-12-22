@@ -50,9 +50,12 @@ def note_delivery_turn(agent_result: Any) -> None:
 
 async def report_delivery(adapter: Any, event: Any, outcome: str) -> None:
     """Fire the hook; *outcome* is ``delivered``, ``failed`` or ``no_reply`` (nothing to send)."""
-    if event.internal:
+    record = _turn.get()
+    if record is None:
+        record = {}
+    if event.internal or record.get("reported"):  # a failure after the report is not a second message
         return
-    record = _turn.get() or {}
+    record["reported"] = True
     streamed = bool(record.get("streamed"))
     delivered_at = time.time()
     if streamed and outcome == "no_reply":
