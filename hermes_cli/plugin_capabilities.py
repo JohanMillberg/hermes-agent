@@ -53,6 +53,8 @@ _CAPABILITY_ROWS = (
     ("conversation.cards", (),
      "Post display-only cards into your conversations (no model call; the model is told a card "
      "was posted, never its text; the card renders in Desktop or as a system line)."),
+    ("gateway.direct_messages", (),
+     "Send direct messages to chat users as the gateway bot, outside any conversation"),
     ("gateway.platform_actions", ("allow_platform_actions",),
      "Act on connected chat platforms as the gateway bot "
      "(add reactions, rename threads) via ctx.platform_actions"))

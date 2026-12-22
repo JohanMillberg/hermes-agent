@@ -594,6 +594,8 @@ Known capability ids: `tools.override`, `llm.provider_override`,
 a turn, see [Plugin LLM Access](../plugin-llm-access.md#asking-the-sessions-own-agent-ctxside_question)),
 `llm.session_fork` (run a bounded background copy of the session's agent, see
 [Plugin LLM Access](../plugin-llm-access.md#forking-the-sessions-own-agent-ctxfork_session)),
+`gateway.direct_messages` (DM chat users as the bot, see
+[Send a direct message](#send-a-direct-message-ctxasend_dm)),
 `gateway.platform_actions` (see `hermes_cli/plugin_capabilities.py` for the
 canonical registry). Unknown ids are ignored. The older per-capability
 config keys (`plugins.entries.<id>.allow_tool_override`, …) still work but
@@ -2291,6 +2293,54 @@ After registration, users can run `hermes my-plugin status`, `hermes my-plugin c
 
 **Active-provider gating:** Memory plugin CLI commands only appear when their provider is the active `memory.provider` in config. If a user hasn't set up your provider, your CLI commands won't clutter the help output.
 
+### Collect a secret privately (`ctx.register_private_input`)
+
+A form whose value goes from the Discord modal straight to your callback: it is never posted, added to the conversation or transcript, sent to a model, passed as a tool argument or logged by Hermes.
+
+```python
+def register(ctx):
+    async def connect(*, user_id: str, value: str) -> str:
+        await store_key(user_id, value)   # your storage; never log or echo `value`
+        return "Connected."               # shown only to that user
+
+    ctx.register_private_input(
+        "connect-acme", connect, title="Connect Acme", label="API key",
+        description="Connect your Acme account", command=True,   # adds /connect-acme
+        ttl_seconds=600, max_length=200)
+
+    def offer(args, **_):
+        return json.dumps(ctx.offer_private_input("connect-acme"))   # posts a button
+```
+
+- `register_private_input(name, submit, *, title, label, description="", button_label="Enter privately", command=False, ttl_seconds=600, max_length=1000)`. `submit(*, user_id, value)` is sync or async.
+- `offer_private_input(name)` (`aoffer_private_input` on the event loop) takes no user: the button is bound to the authenticated author of the current Discord turn, so a model can trigger the offer but never choose who it is for or see the value. It returns `{"ok": True, "message_id"}` or `{"ok": False, "error"}` (`unknown_input`, `no_user`, `unsupported_platform`, `gateway_unavailable`, ...).
+- Each form works once, only for its user, until it expires. A restart or plugin reload invalidates open forms; the user asks for a new one. A callback exception is logged by type only.
+- `command=True` commands appear when the Discord adapter connects, not on a mid-run plugin load.
+- Text you return is shown to the user; keeping the value out of your own logs, errors and storage is your plugin's job. A message the user types into the chat is not protected by this.
+
+### Send a direct message (`ctx.asend_dm`)
+
+Needs the `gateway.direct_messages` capability. Call it from the gateway's event loop (a periodic task, async hook or async command):
+
+```python
+result = await ctx.asend_dm(user_id, "Your review is ready.", idempotency_key=job_id)
+```
+
+`result.status` is `delivered` (with `message_id`), `not_sent` (certainly did not arrive, safe to retry) or `ambiguous` (may have arrived: reconcile, do not blindly resend). `result.error` is a short code. `idempotency_key` becomes Discord's enforced nonce (hashed when over 25 characters), which only deduplicates for a few minutes, so keep your own record. The message is sent whole (at most 2000 characters) and is not added to any conversation transcript. You choose `user_id`: take it from an identity you verified, never from model arguments. A cancelled call (shutdown) is `ambiguous`.
+
+### Run a periodic task in the gateway (`ctx.register_periodic_task`)
+
+```python
+async def drain():
+    ...  # take due jobs from your own durable store, send, record the outcome
+
+ctx.register_periodic_task("drain", drain, interval_seconds=60)
+```
+
+Runs while the messaging gateway serves (not in the CLI): once at start, then `interval_seconds` (at least 5) after each run ends, never overlapping, inside the owning profile's scope. Unload cancels it; at shutdown a run in progress gets ten seconds, then is cancelled, and `asend_dm` already answers `not_sent`. Exceptions are logged and the task runs again. Move blocking storage work to `asyncio.to_thread`. For hourly housekeeping that should wait for an idle host, use `register_idle_task`.
+
+None of these are available to plugins under `plugins.isolation: host`.
+
 ### Register slash commands
 
 Plugins can register in-session slash commands — commands users type during a conversation (like `/lcm status` or `/ping`). These work in both CLI and gateway (Telegram, Discord, etc.).
@@ -2947,6 +2997,9 @@ These are documented with the feature they belong to:
 | `ctx.register_approval_transport(name, present_fn)` | Adds a human approval channel that `security.approval.transport` can select | [Approval transports](../../user-guide/features/plugins.md#approval-transports) |
 | `ctx.post_message(text)` / `await ctx.apost_message(text)` | Posts a live, editable message into the calling session | [Posting a live message](../../user-guide/features/plugins.md#posting-a-live-message) |
 | `ctx.post_card(card, *, session_key=None, origin=None)` / `await ctx.apost_card(...)` | Posts a card into a conversation without a model turn (needs the `conversation.cards` capability) | [Posting a card](../../user-guide/features/plugins.md#posting-a-card) |
+| `ctx.register_private_input(...)` / `ctx.offer_private_input(name)` | A form whose value reaches only your callback | [Collect a secret privately](#collect-a-secret-privately-ctxregister_private_input) |
+| `await ctx.asend_dm(user_id, content)` | Sends one DM with a delivered / not sent / ambiguous outcome | [Send a direct message](#send-a-direct-message-ctxasend_dm) |
+| `ctx.register_periodic_task(name, callback, interval_seconds=...)` | Runs an async job in the gateway | [Run a periodic task](#run-a-periodic-task-in-the-gateway-ctxregister_periodic_task) |
 | `ctx.call_mcp(server, tool, arguments=None, timeout=30)` | Calls a tool on a configured MCP server listed in the plugin's `mcp_allowlist` | [Calling MCP servers from plugins](../../user-guide/features/plugins.md#calling-mcp-servers-from-plugins) |
 | `ctx.session_cwd()` / `ctx.session_surface()` | The calling session's working directory and client or messaging platform | [Plugin code inside the gateway](../../user-guide/features/plugins.md#plugin-code-inside-the-gateway) |
 | `ctx.register_tts_provider(provider)` | Adds a Python text-to-speech engine | [Python plugin providers](../../user-guide/features/tts.md#python-plugin-providers) |
