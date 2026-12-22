@@ -27,6 +27,7 @@ from typing import Any, Dict, Optional
 
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
+from agent.model_attempt_hooks import managed_summary_call as _managed_summary_call, report_stream_retry
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
@@ -2102,17 +2103,6 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
     return api_messages
 
 
-def _managed_summary_call(agent, api_request_id: str, request, callback, *, retry_count: int):
-    from agent import relay_llm
-    return relay_llm.execute_current(
-        request, callback,
-        name=str(getattr(agent, "provider", "") or "provider"), model_name=str(getattr(agent, "model", "") or ""),
-        metadata={"api_mode": str(getattr(agent, "api_mode", "") or "chat_completions"),
-            "api_request_id": api_request_id, "call_role": "iteration_summary", "retry_count": retry_count},
-        defer_logical_completion=True,
-    )
-
-
 def _summary_text(agent, response, **normalize_kwargs) -> str:
     if is_router_timeout_shim(response):
         # Router failure in a 200 envelope (#68396): an empty summary takes the retry slot.
@@ -3565,6 +3555,7 @@ class _StreamingCall(StreamingWaitMonitor):
         probe_kwargs = {k: v for k, v in self.api_kwargs.items() if k not in ("stream", "stream_options")}
         stale_timeout = self._stream_stale_timeout
         self._stream_stale_timeout = float("inf")  # no chunks arrive during the probe
+        report_stream_retry(self.agent, e)  # the probe is a second request
         try:
             probe = interruptible_api_call(self.agent, probe_kwargs)
         except (KeyboardInterrupt, InterruptedError):
@@ -3632,6 +3623,7 @@ class _StreamingCall(StreamingWaitMonitor):
                     if self._route_switched_under_request():
                         self.result["error"] = e
                         return
+                    report_stream_retry(self.agent, e)
         except InterruptedError as e:
             # Fast pre-retry interrupt surfaces through the normal result channel.
             self.result["error"] = e

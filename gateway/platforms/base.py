@@ -433,6 +433,7 @@ from gateway.platforms.helpers import (
     fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
     typing_refresh_wanted, hash_for_log)
 from gateway.platforms.base_post_delivery import run_post_delivery_callback
+from gateway.delivery_timing import DeliveryTally, begin_delivery, report_delivery
 from gateway.platforms.base_delivery_ledger import (
     finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
 from gateway.platforms.base_exec_approval import (
@@ -4246,13 +4247,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""
-        delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
-
-        def _record_delivery(result):
-            nonlocal delivery_attempted, delivery_succeeded
-            if result is not None:
-                delivery_attempted = True
-                delivery_succeeded = delivery_succeeded or bool(getattr(result, "success", False))
+        tally = DeliveryTally()  # feeds the processing-complete and delivery-timing hooks
         from gateway.platforms.base_session_command import guard_under_commands  # the guard it was scheduled under
         interrupt_event = guard_under_commands(self._active_sessions.get(session_key)) or asyncio.Event()
         self._active_sessions.setdefault(session_key, interrupt_event)  # an in-flight command keeps its own
@@ -4260,6 +4255,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         _typing_metadata = typing_metadata_for_turn(self, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata)
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
         generation, cleanup = None, contextlib.ExitStack()
+        begin_delivery()
         try:
             handler = self._message_handler
             if handler is None:
@@ -4300,7 +4296,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     try:
                         _tts_caption_delivered |= await self._play_tts_file(
                             event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
-                            _record_delivery)
+                            tally.record)
                     finally:
                         with contextlib.suppress(OSError):
                             os.remove(_tts_path)
@@ -4322,13 +4318,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 if text_content and not _tts_caption_delivered and not voice_only:
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
-                        is_ephemeral_response, _ephemeral_ttl, _record_delivery)
+                        is_ephemeral_response, _ephemeral_ttl, tally.record)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
-                    anything_sent=delivery_attempted or _tts_caption_delivered or voice_only,
-                    record_delivery=_record_delivery)
+                    anything_sent=tally.attempted or _tts_caption_delivered or voice_only,
+                    record_delivery=tally.record)
             await self._release_turn_marker(event)
-            processing_ok = delivery_succeeded if delivery_attempted else (not response or voice_only)
+            processing_ok = tally.succeeded if tally.attempted else (not response or voice_only)
+            await report_delivery(self, event, tally.outcome)
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),
@@ -4357,6 +4354,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE)
             raise
         except BaseException as e:
+            await report_delivery(self, event, "failed")
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
             await self._notify_turn_error(event, e)

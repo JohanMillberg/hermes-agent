@@ -17,6 +17,7 @@ from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, 
 from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from gateway.delivery_timing import note_delivery_turn
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from storage_user_copy import error_type_name
@@ -113,6 +114,7 @@ class GatewayTurnPersistenceMixin:
             _is_gateway_hidden_reasoning_incomplete_turn, _normalize_empty_agent_response,
             _sanitize_gateway_final_response, _should_clear_resume_pending_after_turn,
         )
+        note_delivery_turn(agent_result)
         response = agent_result.get("final_response") or ""
         # Hidden-reasoning-only retry exhaustion: the loop's sentinel text doubles as final_response
         # and would be delivered verbatim (peer agents would ingest it as a completed turn).

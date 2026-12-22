@@ -334,9 +334,9 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
     ``approved`` is the connector effect a human approved for this call, frozen right after the
     approval: the call middleware passes on must still be that one."""
     dispatch_kwargs: dict[str, Any] = {
-        "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id}
+        "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id,
+        "turn_id": ids.turn_id}
     if function_name == "execute_code":
-        dispatch_kwargs["turn_id"] = ids.turn_id
         # Prefer the caller's list so subagents can't overwrite the parent's
         # tool set via the process-global.
         dispatch_kwargs["enabled_tools"] = enabled_tools if enabled_tools is not None else schemas._last_resolved_tool_names
