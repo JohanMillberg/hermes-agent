@@ -125,7 +125,7 @@ class GatewayInboundHooksMixin:
         return False, None
 
     async def _hm_pre_gateway_dispatch_hook(
-        self, event: MessageEvent, source: SessionSource
+        self, event: MessageEvent, source: SessionSource, *, in_place: bool = False
     ) -> Optional[MessageEvent]:
         """Run the ``pre_gateway_dispatch`` plugin hook; None = drop, else the (maybe rewritten) event.
         Results: ``{"action": "skip"}`` → drop; ``{"action": "rewrite", "text"}`` → replace ``event.text``;
@@ -135,10 +135,14 @@ class GatewayInboundHooksMixin:
 
         Once per inbound message, at ingress (here, or ``admit_producer`` for webhook/relay), never
         while an admitted row EXECUTES: a messaging turn already passed it before its commit, and a
-        local CLI/TUI/Desktop turn never fired it on main, so a skip must not drop committed input."""
+        local CLI/TUI/Desktop turn never fired it on main, so a skip must not drop committed input.
+        The event is marked, so one screened while a reply was running is not screened again when
+        it later becomes a turn. ``in_place`` rewrites ``event`` itself, for a caller that does not
+        keep the returned one."""
         from gateway.session_ingress import executing_admission
-        if executing_admission.get():
+        if executing_admission.get() or getattr(event, "_pre_dispatched", False):
             return event
+        event._pre_dispatched = True
         try:
             from hermes_cli.lifecycle import ainvoke_hook as _ainvoke_hook
             _hook_results = await _ainvoke_hook(
@@ -165,7 +169,7 @@ class GatewayInboundHooksMixin:
                 _new_text = _result.get("text")
                 if isinstance(_new_text, str):
                     from gateway.session_ingress_context import carry_callback
-                    if getattr(event, '_busy_observed', False):
+                    if in_place or getattr(event, '_busy_observed', False):
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
                         _carry_replied_voice_answer(event, event, _new_text)
@@ -173,6 +177,7 @@ class GatewayInboundHooksMixin:
                     else:
                         rewritten = dataclasses.replace(event, text=_new_text)
                         carry_callback(event, rewritten)
+                        rewritten._pre_dispatched = True
                         rewritten._rewritten_from = event  # accept_interrupt reaches the adapter's event
                         _carry_replied_voice_answer(event, rewritten, _new_text)
                         event = rewritten

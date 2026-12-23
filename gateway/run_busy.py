@@ -179,8 +179,10 @@ class GatewayBusySessionMixin:
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
-        return MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
-                            user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
+        event = MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
+                             user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
+        event._pre_dispatched = True  # leftover input was screened when it arrived
+        return event
 
     def _requeue_event_at_front(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
         """Restore *event* at the FIFO head without dropping a staged next turn.
@@ -351,7 +353,7 @@ class GatewayBusySessionMixin:
         if leftover_steer:
             if not pending and not pending_event:
                 pending = leftover_steer
-                logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
+                logger.debug("Delivering leftover /steer as next turn")
             elif pending_event and adapter and session_key:
                 # User steered during the turn, but a background event or queued message arrived.
                 # Deliver the user's steer first and restore the pending event to the head of the queue.
@@ -371,17 +373,12 @@ class GatewayBusySessionMixin:
                         self._session_state(session_key).conversation.queued_events.insert(0, pending_event)
                 pending_event = None
                 pending = leftover_steer
-                logger.debug(
-                    "Delivering leftover /steer before queued event for session %s: '%s...'",
-                    session_key, pending[:40],
-                )
+                logger.debug("Delivering leftover /steer before queued event for session %s", session_key)
             elif pending and not pending_event:
                 if session_key:
                     self._enqueue_fifo(session_key, self._carry_over_event(session_key, source, leftover_steer), adapter)
-                logger.debug(
-                    "Enqueued leftover /steer behind pending message for session %s: '%s...'",
-                    session_key or "?", leftover_steer[:40],
-                )
+                logger.debug("Enqueued leftover /steer behind pending message for session %s",
+                             session_key or "?")
         return pending_event, pending
 
     @contextlib.contextmanager
@@ -1189,6 +1186,13 @@ class GatewayBusySessionMixin:
                 self._queue_or_replace_pending_event(session_key, event)
                 return True
             return False  # base adapter queues silently behind the active turn
+
+        # A busy message never reaches _hm_admit_event before it is stored or sent to the run, so
+        # screen it here. In place: the adapter keeps this object when we return False.
+        if not event.internal and await self._hm_pre_gateway_dispatch_hook(
+            event, event.source, in_place=True
+        ) is None:
+            return True
 
         # Same authorization gate as the cold path, else unauthorized users in shared threads
         # inject messages into a session they don't own.
