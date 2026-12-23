@@ -4254,8 +4254,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         _thread_metadata = _thread_metadata_for_event(event)
         _typing_metadata = typing_metadata_for_turn(self, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata)
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
-        generation, cleanup = None, contextlib.ExitStack()
-        begin_delivery()
+        generation, cleanup, interrupted_reply = None, contextlib.ExitStack(), False
+        begin_delivery(event)
         try:
             handler = self._message_handler
             if handler is None:
@@ -4276,7 +4276,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             if response and interrupt_event.is_set() and session_key in self._pending_messages:
                 logger.info("[%s] Suppressing stale response for interrupted session %s", self.name,
                             session_key)
-                response = None
+                response, interrupted_reply = None, True
             voice_only = event.voice_reply_consumed and not event.voice_text_mirror  # attachments only
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
@@ -4300,6 +4300,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     finally:
                         with contextlib.suppress(OSError):
                             os.remove(_tts_path)
+                tally.text_sent = _tts_caption_delivered or None  # a caption carries the reply text
                 if not _tts_paths and _tts_requested_path is not None:
                     with contextlib.suppress(OSError):
                         os.remove(_tts_requested_path)
@@ -4318,14 +4319,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 if text_content and not _tts_caption_delivered and not voice_only:
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
-                        is_ephemeral_response, _ephemeral_ttl, tally.record)
+                        is_ephemeral_response, _ephemeral_ttl, tally.record_text)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
                     anything_sent=tally.attempted or _tts_caption_delivered or voice_only,
                     record_delivery=tally.record)
             await self._release_turn_marker(event)
             processing_ok = tally.succeeded if tally.attempted else (not response or voice_only)
-            await report_delivery(self, event, tally.outcome)
+            await report_delivery(self, event, "cancelled" if interrupted_reply else tally.outcome)
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),
@@ -4348,13 +4349,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 self._spawn_drain_task(pending_event, session_key, delay=delay)
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
+            await report_delivery(self, event, "delivered" if tally.text_sent else "cancelled")
             expected = asyncio.current_task() in self._expected_cancelled_tasks
             await self._run_processing_hook(
                 "on_processing_complete", event,
                 ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE)
             raise
         except BaseException as e:
-            await report_delivery(self, event, "failed")
+            await report_delivery(self, event, "delivered" if tally.text_sent else "failed")
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
             await self._notify_turn_error(event, e)
