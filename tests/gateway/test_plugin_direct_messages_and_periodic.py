@@ -93,7 +93,7 @@ def _runner(adapter, profile="default"):
     return SimpleNamespace(
         _running=True, _served_profile_for_home=lambda home: profile,
         _authorization_adapter=lambda platform, p: adapter if platform == Platform.DISCORD else None,
-        _shared_bot_target_allowed=lambda *a: True)
+        _shared_bot_user_allowed=lambda *a: True)
 
 
 def _ctx_send(ctx, runner, monkeypatch):

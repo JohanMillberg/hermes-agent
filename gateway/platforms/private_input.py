@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import logging
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -43,11 +44,18 @@ class PendingPrivateInput:
     ``name -> spec`` mapping, so an unloaded or reloaded plugin's old forms are refused."""
 
     def __init__(self, registry: dict, spec: PrivateInputSpec, user_id: str,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, *, home: Any = None):
         self.spec, self.user_id = spec, str(user_id)
+        self._home = home  # the registering plugin's profile; ``submit`` runs scoped to it
         self._registry, self._clock = registry, clock
         self._expires_at = clock() + spec.ttl_seconds
         self._used = False
+
+    def _scope(self):
+        if self._home is None:
+            return nullcontext()
+        from gateway.run import _async_profile_runtime_scope
+        return _async_profile_runtime_scope(self._home)
 
     def refusal(self, user_id: str) -> Optional[str]:
         """Why *user_id* may not use this form now, or ``None``."""
@@ -72,10 +80,11 @@ class PendingPrivateInput:
         """Hand a claimed form's *value* to the plugin; the reply to show the user. An exception is
         reported by type only: its text or traceback may carry the value."""
         try:
-            if inspect.iscoroutinefunction(self.spec.submit):
-                reply = await self.spec.submit(user_id=self.user_id, value=value)
-            else:
-                reply = await asyncio.to_thread(self.spec.submit, user_id=self.user_id, value=value)
+            async with self._scope():
+                if inspect.iscoroutinefunction(self.spec.submit):
+                    reply = await self.spec.submit(user_id=self.user_id, value=value)
+                else:
+                    reply = await asyncio.to_thread(self.spec.submit, user_id=self.user_id, value=value)
         except Exception as exc:  # health: allow BLE001 -- never propagate: the SDK would log it
             logger.warning("private_input plugin=%s input=%s callback failed: %s",
                            self.spec.plugin_id, self.spec.name, type(exc).__name__)

@@ -5,6 +5,7 @@ to the plugin's callback (``gateway/platforms/private_input.py``): it is never p
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from gateway.platforms.base import SendResult
@@ -27,6 +28,10 @@ class DiscordPrivateInputMixin:
     _evaluate_slash_authorization: Any
     _check_slash_authorization: Any
     _send_prompt: Any
+    _build_slash_event: Any
+    _canonicalize: Any
+    _owner_transport_profile: Any
+    gateway_runner: Any
 
     def _private_input_modal(self, discord, pending: PendingPrivateInput):
         adapter = self
@@ -96,31 +101,59 @@ class DiscordPrivateInputMixin:
         return await self._send_prompt(chat_id, metadata, _build, fail_log="private input offer")
 
     def _register_private_input_commands(self, tree) -> None:
-        """One slash command per ``command=True`` registration of this profile's plugins."""
+        """One slash command per ``command=True`` registration of the plugins of this profile and
+        of the profiles routed through this bot."""
         discord = _sdk()
-        from hermes_cli.plugins import discover_plugins, get_plugin_manager
-
-        discover_plugins()  # idempotent; command registration may be the first to need plugins
-        registry = get_plugin_manager()._private_inputs
+        specs: dict = {}
+        for home in [None, *self._routed_profile_homes()]:
+            for name, spec in list(_private_inputs(home).items()):
+                if spec.command:
+                    specs.setdefault(name, spec)
         taken = {command.name for command in tree.get_commands()}
-        for name, spec in list(registry.items()):
-            if not spec.command:
-                continue
+        for name, spec in specs.items():
             if name in taken:
                 logger.warning("private_input plugin=%s: /%s is already a command", spec.plugin_id, name)
                 continue
             tree.add_command(discord.app_commands.Command(
                 name=name, description=(spec.description or spec.title)[:100],
-                callback=self._private_input_command(discord, registry, name)))
+                callback=self._private_input_command(discord, name)))
 
-    def _private_input_command(self, discord, registry: dict, name: str):
+    def _routed_profile_homes(self) -> list:
+        """Homes of the served profiles that ``profile_routes`` reaches through this bot."""
+        config = getattr(self.gateway_runner, "config", None)
+        if config is None or not getattr(config, "multiplex_profiles", False):
+            return []
+        from gateway.run import _multiplex_profile_homes
+        bot = self._owner_transport_profile()
+        routed = {route.profile for route in config.profile_routes
+                  if route.enabled and route.platform == "discord" and route.bot_profile == bot}
+        return [home for profile, home in _multiplex_profile_homes(config) if profile in routed]
+
+    def _private_input_command(self, discord, name: str):
         async def _open(interaction: discord.Interaction):
             if not await self._check_slash_authorization(interaction, f"/{name}"):
                 return
-            spec = registry.get(name)
-            if spec is None:
+            # Resolved per invocation: the invoker's route decides whose plugin receives the value.
+            source = self._build_slash_event(interaction, f"/{name}").source
+            identity = self._canonicalize(source)
+            spec = None
+            if not getattr(source, "profile_route_rejected", False):
+                home = identity.runtime_home if identity is not None else None
+                registry = _private_inputs(home)
+                spec = registry.get(name)
+            if spec is None or not spec.command:
                 await interaction.response.send_message(UNAVAILABLE, ephemeral=True)
                 return
-            pending = PendingPrivateInput(registry, spec, interaction.user.id)
+            pending = PendingPrivateInput(registry, spec, interaction.user.id, home=home)
             await interaction.response.send_modal(self._private_input_modal(discord, pending))
         return _open
+
+
+def _private_inputs(home) -> dict:
+    """The live form registry of the profile at *home* (``None``: the current one)."""
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.plugins import discover_plugins, get_plugin_manager
+
+    with _profile_runtime_scope(home) if home is not None else nullcontext():
+        discover_plugins()  # idempotent; command registration may be the first to need plugins
+        return get_plugin_manager()._private_inputs
