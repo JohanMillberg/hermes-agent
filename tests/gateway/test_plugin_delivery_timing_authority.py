@@ -87,7 +87,8 @@ async def _two_messages(tmp_path, monkeypatch, *, mode, replies, expected, then=
         finally:
             release.set()
         await async_wait_until(lambda: len(deliveries) >= expected, timeout=30)
-        await asyncio.sleep(0.5)  # a second report for either message would land here
+        # every sender has finished, so a second report for either message would be in
+        await async_wait_until(lambda: not adapter._background_tasks, timeout=30)
     return {d["message_id"]: d for d in deliveries}, deliveries, turns, screened
 
 
@@ -107,12 +108,13 @@ async def test_a_mid_turn_message_that_gets_its_own_turn_reports_its_own_deliver
 async def test_a_late_steer_adds_no_event_and_leaves_the_first_turn_its_own(tmp_path, monkeypatch):
     # The held turn makes no tool call, so the steer is left over and answered by a further turn.
     # A steer is not a message of its own (as without an authority): only the first one is reported.
-    _by_id, deliveries, turns, _screened = await _two_messages(
+    _by_id, deliveries, turns, screened = await _two_messages(
         tmp_path, monkeypatch, mode="steer", replies=["answer one", "answer two"], expected=1)
 
     assert [(d["message_id"], d["turn_id"], d["outcome"]) for d in deliveries] == [
         ("in-1", turns[0], "delivered")]
     assert len(turns) == 2
+    assert screened == ["first question", "second question"]  # a steered message is screened too
 
 
 @pytest.mark.asyncio
