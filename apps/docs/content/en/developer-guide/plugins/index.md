@@ -2399,7 +2399,7 @@ async def drain():
 ctx.register_periodic_task("drain", drain, interval_seconds=60)
 ```
 
-Runs while the messaging gateway serves (not in the CLI): once at start, then `interval_seconds` (at least 5) after each run ends, never overlapping, inside the owning profile's scope. Unload cancels it; at shutdown a run in progress gets ten seconds, then is cancelled, and `asend_dm` already answers `not_sent`. Exceptions are logged and the task runs again. Move blocking storage work to `asyncio.to_thread`. For hourly housekeeping that should wait for an idle host, use `register_idle_task`.
+Runs while the messaging gateway serves (not in the CLI): once at start, then `interval_seconds` (at least 5) after each run ends, never overlapping, inside the owning profile's scope. Unload and reload stop further runs but let the one in progress finish, and the reloaded task starts only after it has. No run starts while `hermes pause` is engaged. At shutdown a run in progress gets ten seconds, then is cancelled, and `asend_dm` already answers `not_sent`; a run that ignores the cancel is logged and abandoned two seconds later. Cancelling does not stop a thread started with `asyncio.to_thread`. Exceptions are logged and the task runs again. Move blocking storage work to `asyncio.to_thread`. For hourly housekeeping that should wait for an idle host, use `register_idle_task`.
 
 None of these are available to plugins under `plugins.isolation: host`.
 
