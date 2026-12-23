@@ -276,15 +276,15 @@ class GatewayAuthorizationMixin:
         shared = SharedRouteAdapters({platform: sentinel}, routes, dispatch_routes=dispatch_routes)
         return shared.get(platform, target) is sentinel
 
-    def _shared_bot_user_allowed(self, platform: Platform, profile: str, user_id) -> bool:
+    def _shared_bot_user_allowed(self, platform: Platform, profile: str, user_id, chat_id: str) -> bool:
         """:meth:`_shared_bot_target_allowed` for a DM addressed by user id: a satellite borrowing
-        the default bot may reach only a user whose DMs the inbound routes dispatch to it."""
+        the default bot may reach only a user whose DM (channel *chat_id*) the inbound routes
+        dispatch to it."""
         if not self._is_shared_bot_satellite(profile):
             return True
         if platform in (self._profile_adapters_map().get(profile) or {}):
             return True
-        # The DM channel id is unknown before the send, so only the sender can match a route.
-        source = SessionSource(platform=platform, chat_id="", chat_type="dm", user_id=str(user_id))
+        source = SessionSource(platform=platform, chat_id=str(chat_id), chat_type="dm", user_id=str(user_id))
         return self._default_bot_routes_to(source, profile)
 
     def _is_routed_turn_origin(self, platform: Platform, profile: str, chat_id, thread_id=None) -> bool:

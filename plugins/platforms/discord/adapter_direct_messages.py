@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from gateway.platforms.direct_message import DirectMessageResult
 
@@ -35,9 +35,11 @@ class DiscordDirectMessageMixin:
     is_connected: bool
 
     async def send_direct_message(self, user_id: str, content: str, *,
-                                  idempotency_key: Optional[str] = None) -> DirectMessageResult:
+                                  idempotency_key: Optional[str] = None,
+                                  allow_channel: Optional[Callable[[str], bool]] = None) -> DirectMessageResult:
         """*content* as one message (never split). With *idempotency_key*, Discord's enforced nonce
-        returns the first message instead of posting a duplicate for a few minutes."""
+        returns the first message instead of posting a duplicate for a few minutes. *allow_channel*
+        is asked about the DM channel id once it is known, before anything is posted."""
         from plugins.platforms.discord.adapter import discord
 
         if not content or len(content) > _CONTENT_LIMIT:
@@ -50,6 +52,8 @@ class DiscordDirectMessageMixin:
             async with asyncio.timeout(_TIMEOUT_S):
                 user = client.get_user(uid) or await client.fetch_user(uid)
                 channel = user.dm_channel or await user.create_dm()
+            if allow_channel is not None and not allow_channel(str(channel.id)):
+                return DirectMessageResult("not_sent", error="adapter_unavailable")
         except Exception as exc:  # health: allow BLE001 -- nothing was posted yet
             logger.warning("direct_message: recipient unavailable (%s)", type(exc).__name__)
             return DirectMessageResult("not_sent", error="recipient_unavailable")

@@ -35,7 +35,7 @@ def _discord_errors(monkeypatch):
 
 def _adapter(send):
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="t", extra={}))
-    channel = SimpleNamespace(send=send)
+    channel = SimpleNamespace(id=9001, send=send)
     user = SimpleNamespace(dm_channel=None, create_dm=AsyncMock(return_value=channel))
     adapter._client = MagicMock()
     adapter._client.get_user.return_value = None

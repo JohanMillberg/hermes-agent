@@ -81,18 +81,48 @@ def test_slash_command_of_a_plugin_only_the_routed_profile_has_is_registered(sha
     assert seen == [("coach", OWNER, hermes_home_key(shared_bot.home))]
 
 
-def test_satellite_profile_can_dm_its_routed_user_and_nobody_else(shared_bot, monkeypatch):
-    send = AsyncMock(return_value=SimpleNamespace(status="delivered", error=""))
-    shared_bot.adapter.send_direct_message = send
+def _dm_from_coach(shared_bot, monkeypatch, *user_ids):
+    """``asend_dm`` from ``coach``; the statuses and the user ids Discord actually posted to."""
+    posted = []
+
+    def user(uid):
+        channel = SimpleNamespace(id=int(uid) + 1, send=AsyncMock(
+            side_effect=lambda **_: posted.append(str(uid)) or SimpleNamespace(id=1)))
+        return SimpleNamespace(dm_channel=channel)
+
+    shared_bot.adapter._client = SimpleNamespace(get_user=user)
+    shared_bot.adapter._running = True
     ctx = _register(shared_bot.home, [], "coach")
     monkeypatch.setattr(ctx, "_granted_in_own_home", lambda cap: True)
 
     async def _go():
         shared_bot.runner._gateway_loop = asyncio.get_running_loop()
         monkeypatch.setattr("gateway.run._gateway_runner_ref", lambda: shared_bot.runner)
-        return await ctx.asend_dm(OWNER, "hi"), await ctx.asend_dm(OTHER, "hi")
+        return [await ctx.asend_dm(user_id, "hi") for user_id in user_ids]
 
-    routed, stranger = asyncio.run(_go())
-    assert routed.status == "delivered"
-    assert (stranger.status, stranger.error) == ("not_sent", "adapter_unavailable")
-    assert [call.args[0] for call in send.await_args_list] == [OWNER]
+    return [(result.status, result.error) for result in asyncio.run(_go())], posted
+
+
+def test_satellite_profile_can_dm_its_routed_user_and_nobody_else(shared_bot, monkeypatch):
+    results, posted = _dm_from_coach(shared_bot, monkeypatch, OWNER, OTHER)
+    assert results == [("delivered", ""), ("not_sent", "adapter_unavailable")]
+    assert posted == [OWNER]
+
+
+def test_satellite_profile_cannot_dm_a_user_whose_dm_channel_routes_elsewhere(shared_bot, monkeypatch):
+    # OWNER's DM channel is routed to another profile: the more specific user route is absent.
+    shared_bot.runner.config.profile_routes = parse_profile_routes([
+        {"name": "other-dm", "platform": "discord", "profile": "default", "chat_id": str(int(OWNER) + 1)},
+        {"name": "everyone", "platform": "discord", "profile": "coach"},
+    ])
+    results, posted = _dm_from_coach(shared_bot, monkeypatch, OWNER, OTHER)
+    assert results == [("not_sent", "adapter_unavailable"), ("delivered", "")]
+    assert posted == [OTHER]
+
+
+def test_satellite_profile_can_dm_a_user_whose_dm_channel_routes_to_it(shared_bot, monkeypatch):
+    shared_bot.runner.config.profile_routes = parse_profile_routes(
+        [{"name": "owner-dm", "platform": "discord", "profile": "coach", "chat_id": str(int(OWNER) + 1)}])
+    results, posted = _dm_from_coach(shared_bot, monkeypatch, OWNER, OTHER)
+    assert results == [("delivered", ""), ("not_sent", "adapter_unavailable")]
+    assert posted == [OWNER]
