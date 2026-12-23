@@ -2376,7 +2376,7 @@ def register(ctx):
 - `register_private_input(name, submit, *, title, label, description="", button_label="Enter privately", command=False, ttl_seconds=600, max_length=1000)`. `submit(*, user_id, value)` is sync or async.
 - `offer_private_input(name)` (`aoffer_private_input` on the event loop) takes no user: the button is bound to the authenticated author of the current Discord turn, so a model can trigger the offer but never choose who it is for or see the value. It returns `{"ok": True, "message_id"}` or `{"ok": False, "error"}` (`unknown_input`, `no_user`, `unsupported_platform`, `gateway_unavailable`, ...).
 - Each form works once, only for its user, until it expires. A restart or plugin reload invalidates open forms; the user asks for a new one. A callback exception is logged by type only.
-- `command=True` commands appear when the Discord adapter connects, not on a mid-run plugin load.
+- `command=True` commands appear when the Discord adapter connects, not on a mid-run plugin load. Where profiles share one bot, a command reaches the plugin of the profile the invoker is routed to, and `submit` runs inside that profile's scope.
 - Text you return is shown to the user; keeping the value out of your own logs, errors and storage is your plugin's job. A message the user types into the chat is not protected by this.
 
 ### Send a direct message (`ctx.asend_dm`)
@@ -2387,7 +2387,7 @@ Needs the `gateway.direct_messages` capability. Call it from the gateway's event
 result = await ctx.asend_dm(user_id, "Your review is ready.", idempotency_key=job_id)
 ```
 
-`result.status` is `delivered` (with `message_id`), `not_sent` (certainly did not arrive, safe to retry) or `ambiguous` (may have arrived: reconcile, do not blindly resend). `result.error` is a short code. `idempotency_key` becomes Discord's enforced nonce (hashed when over 25 characters), which only deduplicates for a few minutes, so keep your own record. The message is sent whole (at most 2000 characters) and is not added to any conversation transcript. You choose `user_id`: take it from an identity you verified, never from model arguments. A cancelled call (shutdown) is `ambiguous`.
+`result.status` is `delivered` (with `message_id`), `not_sent` (certainly did not arrive, safe to retry) or `ambiguous` (may have arrived: reconcile, do not blindly resend). `result.error` is a short code. `idempotency_key` becomes Discord's enforced nonce (hashed when over 25 characters), which only deduplicates for a few minutes, so keep your own record. The message is sent whole (at most 2000 characters) and is not added to any conversation transcript. You choose `user_id`: take it from an identity you verified, never from model arguments. A profile without its own bot, served through the default one, can only message a user whose DMs `profile_routes` sends to it (`adapter_unavailable` otherwise). A cancelled call (shutdown) is `ambiguous`.
 
 ### Run a periodic task in the gateway (`ctx.register_periodic_task`)
 

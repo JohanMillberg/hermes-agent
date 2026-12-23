@@ -34,7 +34,7 @@ def _adapter():
 
 def _interaction(user_id):
     return SimpleNamespace(
-        user=SimpleNamespace(id=int(user_id), name="u", roles=[]), guild=None, guild_id=None,
+        user=SimpleNamespace(id=int(user_id), name="u", display_name="u", roles=[]), guild=None, guild_id=None,
         channel=None, channel_id=1,
         response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(), defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()))

@@ -109,7 +109,7 @@ class PluginGatewayCtxMixin(PluginCapabilityCtxMixin):
         from gateway.config import Platform
         profile = runner._served_profile_for_home(self._manager.home_path)
         adapter = runner._authorization_adapter(Platform.DISCORD, profile) if profile else None
-        if adapter is None or not runner._shared_bot_target_allowed(Platform.DISCORD, profile, user_id):
+        if adapter is None or not runner._shared_bot_user_allowed(Platform.DISCORD, profile, user_id):
             return DirectMessageResult("not_sent", error="adapter_unavailable")
         result = await adapter.send_direct_message(str(user_id), content, idempotency_key=idempotency_key)
         logger.info("plugin_direct_message plugin=%s status=%s %s", self.plugin_id, result.status, result.error)
