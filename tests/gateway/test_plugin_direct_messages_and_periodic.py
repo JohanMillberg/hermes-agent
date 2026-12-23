@@ -2,6 +2,7 @@
 import asyncio
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import gateway.run  # import-time checkout probes run at collection
+from agent import estop
 from gateway.config import Platform, PlatformConfig
 from gateway.plugin_periodic import PluginPeriodicScheduler
 from gateway.run_shutdown import GatewayShutdownMixin
@@ -153,12 +155,102 @@ def test_periodic_task_runs_once_then_per_interval_without_overlap_and_survives_
     assert runs == [0.0, 60.0]
 
 
-def test_unload_and_stop_cancel_running_tasks():
+async def _tick_until(scheduler, event):
+    # The callback starts only after the profile scope is entered (off-loop), so keep ticking.
+    async with asyncio.timeout(30):
+        while not event.is_set():
+            scheduler.tick()
+            await asyncio.sleep(0.01)
+
+
+def test_stop_returns_when_a_callback_ignores_cancellation(caplog):
+    manager, ctx = _context()
+
+    async def _go():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def stubborn():
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+
+        ctx.register_periodic_task("drain", stubborn, interval_seconds=60)
+        scheduler = _scheduler(manager, [0.0])
+        await _tick_until(scheduler, started)
+        stopping = asyncio.ensure_future(scheduler.stop(grace=0, cancel_grace=0.05))
+        done, _ = await asyncio.wait([stopping], timeout=5)
+        release.set()
+        await stopping
+        assert done, "stop() waited for a callback that ignores cancellation"
+
+    asyncio.run(_go())
+    assert f"periodic task {ctx.plugin_id}:drain did not stop" in caplog.text
+
+
+def test_reload_waits_for_the_old_run_that_is_still_working_in_a_thread():
+    manager, ctx = _context()
+
+    async def _go():
+        old_started, new_started = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+
+        async def old():
+            old_started.set()
+            await asyncio.to_thread(release.wait, 30)
+
+        async def new():
+            new_started.set()
+
+        scheduler = _scheduler(manager, [0.0])
+        registration = ctx.register_periodic_task("drain", old, interval_seconds=60)
+        await _tick_until(scheduler, old_started)
+        registration.dispose()
+        scheduler.tick()  # a tick may land between unload and load
+        await _settle()
+        ctx.register_periodic_task("drain", new, interval_seconds=60)
+        for _ in range(10):
+            scheduler.tick()
+            await asyncio.sleep(0.01)
+        overlapped = new_started.is_set()
+        release.set()
+        assert not overlapped
+        await _tick_until(scheduler, new_started)  # due at once, not after old's interval
+        await scheduler.stop()
+
+    asyncio.run(_go())
+
+
+def test_no_periodic_run_starts_while_paused():
+    manager, ctx = _context()
+
+    async def _go():
+        started = asyncio.Event()
+
+        async def drain():
+            started.set()
+
+        ctx.register_periodic_task("drain", drain, interval_seconds=60)
+        scheduler = _scheduler(manager, [0.0])
+        estop.engage("test")
+        try:
+            scheduler.tick()
+            assert not scheduler._running
+        finally:
+            estop.disengage()
+        await _tick_until(scheduler, started)
+        await scheduler.stop()
+
+    asyncio.run(_go())
+
+
+def test_stop_cancels_a_run_that_outlasts_the_grace():
     manager, ctx = _context()
     cancelled = []
 
     async def _go():
-        # The callback starts only after the profile scope is entered (off-loop), so wait for it.
         started = asyncio.Event()
 
         async def hang():
@@ -169,21 +261,13 @@ def test_unload_and_stop_cancel_running_tasks():
                 cancelled.append(True)
                 raise
 
-        scheduler = _scheduler(manager, [0.0])
-        registration = ctx.register_periodic_task("drain", hang, interval_seconds=60)
-        scheduler.tick()
-        await asyncio.wait_for(started.wait(), timeout=30)
-        registration.dispose()
-        scheduler.tick()
-        await _settle()
-        assert cancelled == [True]
-        started.clear()
         ctx.register_periodic_task("drain", hang, interval_seconds=60)
-        scheduler.tick()
-        await asyncio.wait_for(started.wait(), timeout=30)
+        scheduler = _scheduler(manager, [0.0])
+        await _tick_until(scheduler, started)
         await scheduler.stop(grace=0)
         scheduler.tick()
-        assert cancelled == [True, True]
+        assert cancelled == [True]
+        assert not scheduler._running
 
     asyncio.run(_go())
 
