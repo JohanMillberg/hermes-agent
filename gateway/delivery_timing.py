@@ -1,13 +1,16 @@
 """``post_gateway_delivery``: when an inbound message arrived and when its reply reached the chat.
 
-One event per message the adapter processed, content-free, observer only and fail-open. The
-adapter opens the record; the runner notes which agent turn answered it, and closes it early when
-a queued or interrupting follow-up takes over the same adapter task. ``delivered`` means the reply
+One event per message that was answered, content-free, observer only and fail-open. Whoever sends
+the reply (the adapter task, or the shared runtime's busy observer) opens the record; the runner
+notes which agent turn answered it, and closes it early when a queued or interrupting follow-up
+takes over the same adapter task. Under a session authority the turn runs in its drain task, so
+the record and the turn's notes are joined by admission id. ``delivered`` means the reply
 text reached the chat (attachments count only for a reply without text).
 """
 
 import logging
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Optional
 
@@ -46,6 +49,35 @@ def begin_delivery(event: Any) -> None:
     _turn.set({"event": event})
 
 
+def join_admission(turns: dict, admission_id: str) -> None:
+    """The message being delivered was admitted: its turn's notes are those of *admission_id*."""
+    record = _turn.get()
+    if record is not None and "event" in record:
+        record["turn"] = turns.setdefault(admission_id, {})
+
+
+def message_was_admitted() -> bool:
+    """False for input no turn of its own answers (a steer, a command)."""
+    return "turn" in (_turn.get() or {})
+
+
+def note_message_dropped() -> None:
+    """The admitted message was cancelled before any turn answered it (a later /stop or /new)."""
+    record = _turn.get()
+    if record is not None:
+        record["interrupted"] = True
+
+
+@contextmanager
+def admitted_turn(turns: dict, admission_id: str):
+    """Collect one admitted turn's notes apart: the drain task outlives the message that began it."""
+    token = _turn.set(turns.setdefault(admission_id, {}))
+    try:
+        yield
+    finally:
+        _turn.reset(token)
+
+
 def note_delivery_agent(agent_holder: list) -> None:
     """Keep the running turn's agent reachable: a cancelled turn never returns a result."""
     record = _turn.get()
@@ -74,6 +106,9 @@ async def report_before_followup(adapter: Any, followup_event: Any, interrupted:
     record = _turn.get()
     if record is None:
         return
+    if "event" not in record:  # an authority turn, reported by its sender: keep its notes its own
+        _turn.set({})
+        return
     await report_delivery(adapter, record.get("event"), "cancelled" if interrupted else "no_reply")
     if followup_event is not None:
         record.clear()
@@ -86,7 +121,8 @@ def note_delivery_turn(agent_result: Any) -> None:
     if record is None or not isinstance(agent_result, dict):
         return
     streamed = bool(agent_result.get("already_sent"))
-    record.update(session_id=agent_result.get("session_id") or "",
+    record.update(interrupted=bool(agent_result.get("interrupted")),
+                  session_id=agent_result.get("session_id") or "",
                   turn_id=agent_result.get("turn_id") or "",
                   streamed=streamed, streamed_at=time.time() if streamed else None)
 
@@ -100,6 +136,9 @@ async def report_delivery(adapter: Any, event: Any, outcome: str) -> None:
     if event is None or event.internal or record.get("reported"):  # a failure after the report is not a second message
         return
     record["reported"] = True
+    record = {**record, **record.get("turn", {})}
+    if record.get("interrupted"):  # whatever went out was the interrupt notice, not the reply
+        outcome = "cancelled"
     streamed = bool(record.get("streamed"))
     delivered_at = time.time()
     sent = record.get("sent_outcome")
