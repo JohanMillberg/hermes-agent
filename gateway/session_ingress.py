@@ -731,7 +731,7 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             _move_marker(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
             _hand_back_delivery_choice(event, delivery_event)
-            delivered = await deliver_response(adapter, delivery_event, session_key, response, tally)
+            delivered = await deliver_response(adapter, delivery_event, session_key, response, tally=tally)
             outcome = tally.outcome
         except asyncio.CancelledError:
             outcome = 'delivered' if tally.text_sent else 'cancelled'
