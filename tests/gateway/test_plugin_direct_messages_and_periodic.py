@@ -17,6 +17,7 @@ from gateway.run_shutdown import GatewayShutdownMixin
 from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
 from plugins.platforms.discord import adapter as discord_adapter
 from plugins.platforms.discord.adapter import DiscordAdapter
+from tests.waiting import async_wait_until
 
 
 class _HTTPError(Exception):
@@ -157,10 +158,7 @@ def test_periodic_task_runs_once_then_per_interval_without_overlap_and_survives_
 
 async def _tick_until(scheduler, event):
     # The callback starts only after the profile scope is entered (off-loop), so keep ticking.
-    async with asyncio.timeout(30):
-        while not event.is_set():
-            scheduler.tick()
-            await asyncio.sleep(0.01)
+    await async_wait_until(lambda: scheduler.tick() or event.is_set(), timeout=30)
 
 
 def test_stop_returns_when_a_callback_ignores_cancellation(caplog):
@@ -211,9 +209,8 @@ def test_reload_waits_for_the_old_run_that_is_still_working_in_a_thread():
         scheduler.tick()  # a tick may land between unload and load
         await _settle()
         ctx.register_periodic_task("drain", new, interval_seconds=60)
-        for _ in range(10):
-            scheduler.tick()
-            await asyncio.sleep(0.01)
+        ticks = iter(range(10))
+        await async_wait_until(lambda: scheduler.tick() or next(ticks, None) is None)
         overlapped = new_started.is_set()
         release.set()
         assert not overlapped

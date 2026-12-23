@@ -14,7 +14,7 @@ import time
 from typing import Any, Callable
 
 from agent.estop import check_paused
-from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from agent.runtime_scope import bind_state, scope_for_profile
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +74,9 @@ class PluginPeriodicScheduler:
             del self._due[key]
 
     def _paused(self, home) -> bool:
-        token = set_hermes_home_override(home)  # a profile's own ESTOP counts, not only the root's
-        try:
+        # Bound to the profile so that its own ESTOP counts, not only the root's. Only home matters.
+        with bind_state(scope_for_profile(home), secrets={}, terminal=False):
             return check_paused(f"plugin periodic tasks ({home})", logger)
-        finally:
-            reset_hermes_home_override(token)
 
     def _finished(self, key: tuple[str, str], spec: Any) -> None:
         self._running.pop(key, None)
