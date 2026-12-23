@@ -44,7 +44,8 @@ async def _post(runner: Any, ctx: Any, spec: Any, session_key: str, route: Any, 
         send = getattr(target.adapter, "send_private_input_offer", None)
         if target.platform != "discord" or send is None:
             return _err("unsupported_platform")
-        pending = PendingPrivateInput(ctx._manager._private_inputs, spec, user_id)
+        pending = PendingPrivateInput(ctx._manager._private_inputs, spec, user_id,
+                                      home=ctx._manager.home_path)
         sent = await send(target.chat_id, pending, metadata=target.metadata)
     except Exception:  # health: allow BLE001 -- the plugin gets a result, never the raise
         logger.warning("private_input plugin=%s offer failed", ctx.plugin_id, exc_info=True)
