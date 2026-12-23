@@ -155,6 +155,11 @@ async def test_a_follow_up_sent_mid_turn_gets_its_own_delivery_event(
         adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
         await adapter.handle_message(_dm_event("first question", "in-1"))
         await async_wait_until(started.is_set, timeout=30)
+        # The gateway starts tracking a new agent on a poll, which a warm process can outrun; until
+        # then a busy message has no agent to interrupt and the held turn could finish untouched.
+        [session_key] = adapter._active_sessions
+        await async_wait_until(lambda: runner._session_state(session_key).turn.agent
+                               not in (None, gateway_run._AGENT_PENDING_SENTINEL), timeout=30)
         between = time.time()
         await adapter.handle_message(_dm_event("second question", "in-2"))
         release.set()
