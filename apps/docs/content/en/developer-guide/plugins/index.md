@@ -594,6 +594,8 @@ Known capability ids: `tools.override`, `llm.provider_override`,
 a turn, see [Plugin LLM Access](../plugin-llm-access.md#asking-the-sessions-own-agent-ctxside_question)),
 `llm.session_fork` (run a bounded background copy of the session's agent, see
 [Plugin LLM Access](../plugin-llm-access.md#forking-the-sessions-own-agent-ctxfork_session)),
+`gateway.direct_messages` (DM chat users as the bot, see
+[Send a direct message](#send-a-direct-message-ctxasend_dm)),
 `gateway.platform_actions` (see `hermes_cli/plugin_capabilities.py` for the
 canonical registry). Unknown ids are ignored. The older per-capability
 config keys (`plugins.entries.<id>.allow_tool_override`, …) still work but
@@ -1111,7 +1113,7 @@ def unit_convert(args: dict, **kwargs) -> str:
 2. **Return:** Always a JSON string. Success and errors alike.
 3. **Never raise:** Catch all exceptions, return error JSON instead.
 4. **Accept `**kwargs`:** Hermes injects context keywords (`task_id`, `session_id`, `conversation_id`,
-   `user_task`, `parent_agent`, ...) and only forwards the ones your signature names, so `def handler(args)`
+   `turn_id` (the same id `pre_llm_call` received), `user_id`, `user_task`, `parent_agent`, ...) and only forwards the ones your signature names, so `def handler(args)`
    works; `**kwargs` is how you opt into the full, additively growing context.
    Inside a plugin's [session fork](../plugin-llm-access.md#forking-the-sessions-own-agent-ctxfork_session)
    the handler also receives `turn_origin="plugin_fork:<plugin id>"`; live-turn calls carry none.
@@ -1994,6 +1996,9 @@ Each hook is documented in full on the **[Event Hooks reference](../../user-guid
 | `pre_api_request` | Before each raw provider API request (several per turn when the model calls tools) | `session_id: str, model: str, provider: str, base_url: str, api_mode: str, api_call_count: int, message_count: int, tool_count: int, approx_input_tokens: int, max_tokens: int, request: dict` | ignored |
 | `post_api_request` | After each raw provider API request returns | `pre_api_request` fields plus `api_duration: float, finish_reason: str, response_model: str \| None, usage: dict, response: dict, assistant_content_chars: int, assistant_tool_call_count: int` | ignored |
 | `api_request_error` | A provider API call raised | correlation fields plus `status_code: int \| None, retry_count: int \| None, max_retries: int \| None, retryable: bool \| None, reason: str \| None, error: dict, request: dict` | ignored |
+| [`on_model_attempt`](#model-attempt-telemetry) | After every primary model request attempt, retries and failures included | content-free; see [Model attempt telemetry](#model-attempt-telemetry) | ignored |
+| [`transform_provider_failure_reply`](#provider-outage-reply) | A turn failed because the primary model route is exhausted or unavailable | `reason: str, retryable: bool, provider: str, model: str, session_id: str, turn_id: str, user_id: str, platform: str` | replacement reply `str` or `None` |
+| [`post_gateway_delivery`](#gateway-delivery-timing) | The gateway finished handling an inbound message | see [Gateway delivery timing](#gateway-delivery-timing) | ignored |
 | `pre_auxiliary_call` | Before each provider attempt of an auxiliary LLM call (titling, compression, MoA, vision, approval, ...); not a `pre_api_request` | `aux_task: str` plus the `pre_api_request` fields (`session_id`/`task_id`/`turn_id` are the parent turn's or empty, `api_request_id: str`, `retry_count: int`, `streaming: bool`, `request: dict`) | ignored |
 | `post_auxiliary_call` | After that attempt returns or raises | `pre_auxiliary_call` fields plus `api_duration: float, finish_reason, response_model, usage: dict \| None, response: dict \| None, error: str \| None, error_type: str \| None` | ignored |
 | [`on_session_start`](../../user-guide/features/hooks.md#on_session_start) | New session created (first turn only) | `session_id: str, model: str, platform: str` | ignored |
@@ -2017,6 +2022,62 @@ The kanban lifecycle hooks fire **after** the board DB change commits, so a call
 
 The **API request hooks** are observers for the raw provider request, one level below the per-turn `pre_llm_call` / `post_llm_call` pair: a single turn that calls tools makes several API requests, and these hooks fire around each one. They exist for observability plugins (tracing, cost accounting, latency dashboards). The `request` and `response` kwargs are sanitized, size-capped JSON views of the provider payload (sensitive keys redacted, long strings truncated, SDK objects normalized), and `usage` is a plain token-summary dict. Every payload carries the correlation fields `turn_id`, `api_request_id`, `task_id`, `session_id`, and `api_call_count`, so a plugin can stitch requests, tool calls, and turns together. `api_request_error` fires when a provider call raises and adds `status_code`, `retry_count` / `max_retries`, `retryable`, `reason`, and an `error` dict with `type` and `message`.
 
+### Model attempt telemetry [#model-attempt-telemetry]
+
+`on_model_attempt` is the hook to use for usage and latency accounting: it never carries prompts,
+responses or provider error text. It fires once per request attempt of the agent loop's primary
+model, including retries (also those made inside one streaming call), fallback attempts, interrupted
+requests and the iteration-limit summary. Auxiliary calls report through `post_auxiliary_call`; the
+Codex app-server runtime and retries hidden inside a provider SDK are not reported separately.
+
+| Keyword | Value |
+|---|---|
+| `session_id`, `turn_id`, `api_request_id`, `user_id`, `platform` | correlation; `""` when unknown. `user_id` is the platform's raw id, so pseudonymize before storing |
+| `provider`, `model`, `response_model`, `api_mode` | the route of this attempt |
+| `attempt` | 1-based, counted per `api_request_id` |
+| `outcome` | `"ok"`, `"error"` or `"interrupted"`. A content refusal returns `"ok"` here and also fires `api_request_error` |
+| `error_type`, `status_code` | exception class name, `"InvalidAPIResponse"` or `"PartialStream"`; HTTP status; else `None` |
+| `started_at`, `ended_at`, `latency_s` | epoch seconds and duration |
+| `usage` | token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `prompt_tokens`, `total_tokens`), or `None` when the provider reported none |
+| `cost_usd`, `cost_status` | estimate, or `None` with `"unknown"`; unknown is not free |
+
+```python
+def record(*, provider, model, outcome, latency_s, usage, cost_usd, **_):
+    store(provider, model, outcome, latency_s, (usage or {}).get("total_tokens"), cost_usd)
+
+ctx.register_hook("on_model_attempt", record)
+```
+
+### Provider outage reply [#provider-outage-reply]
+
+`transform_provider_failure_reply` fires after retries and the fallback chain are spent, when the
+turn's `failure_reason` says the route is down or exhausted (rate limit, billing, auth, overload,
+server error, timeout, missing model, invalid or unclassified response). Rejections of the request's
+content, interrupted turns and subagents do not fire it. The first non-empty string replaces the
+reply; the turn stays failed, so a chat gateway still appends its "not processed" line.
+
+```python
+ctx.register_hook("transform_provider_failure_reply",
+                  lambda *, reason, **_: "Coaching is unavailable right now. Nothing was changed.")
+```
+
+### Gateway delivery timing [#gateway-delivery-timing]
+
+`post_gateway_delivery` fires once per inbound message the platform adapter processed (not for
+internal events). Filter on `platform` and `chat_type`, e.g. `"discord"` and `"dm"`.
+
+| Keyword | Value |
+|---|---|
+| `platform`, `chat_type`, `chat_id`, `user_id`, `message_id` | the inbound message |
+| `session_id`, `turn_id` | the agent turn that answered; `""` for a command or a message that ran no turn |
+| `received_at`, `delivered_at` | epoch seconds; `delivered_at` is `None` unless `outcome == "delivered"` |
+| `outcome` | `"delivered"` (the reply text was sent; attachments count only for a reply without text), `"failed"`, `"cancelled"` (stopped or superseded before it was sent), or `"no_reply"` (nothing to send) |
+| `streamed` | the reply reached the chat by streaming; `delivered_at` is when the turn confirmed it |
+
+A message queued behind a running turn, or one that interrupts it, gets its own event, and the
+earlier message's event fires before the follow-up turn starts. A message steered into a running
+turn gets none.
+
 ### Where each hook fires [#hook-fire-sites]
 
 Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. This table names the function that fires each one, so you can read the exact call and payload. Paths are relative to the repository root. When you add a hook, add its row here in the same change.
@@ -2038,6 +2099,9 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `pre_api_request` | `agent/turn_api_request.py` `_fire_pre_api_request_hook` |
 | `post_api_request` | `agent/turn_response_intake.py` `_fire_post_api_request_hook` |
 | `api_request_error` | `agent/api_request_hooks.py` `ApiRequestHooksMixin._invoke_api_request_error_hook` |
+| `on_model_attempt` | `agent/model_attempt_hooks.py` `observe_model_attempt` / `report_stream_retry`, called from `agent/turn_api_call.py` `perform_api_call`, `managed_summary_call` and `agent/chat_completion_helpers.py` |
+| `transform_provider_failure_reply` | `agent/provider_failure_reply.py` `apply_provider_failure_reply`, called from `agent/conversation_loop.py` `run_conversation` |
+| `post_gateway_delivery` | `gateway/delivery_timing.py` `report_delivery`, called from `gateway/platforms/base.py` `_process_message_in_task` |
 | `pre_auxiliary_call` / `post_auxiliary_call` | `agent/auxiliary_hooks.py` `_AuxCallHooks.pre` / `_AuxCallHooks.post` |
 | `transform_api_error_classification` | `hermes_cli/plugins.py` `get_plugin_error_classification`, called from `agent/error_classifier.py` `_plugin_verdict` |
 | `on_session_start` | `agent/conversation_loop.py` `_restore_or_build_system_prompt` |
@@ -2290,6 +2354,54 @@ After registration, users can run `hermes my-plugin status`, `hermes my-plugin c
 **Memory provider plugins** use a convention-based approach instead: add a `register_cli(subparser)` function to your plugin's `cli.py` file. The memory plugin discovery system finds it automatically — no `ctx.register_cli_command()` call needed. See the [Memory Provider Plugin guide](../memory-provider-plugin.md#adding-cli-commands) for details.
 
 **Active-provider gating:** Memory plugin CLI commands only appear when their provider is the active `memory.provider` in config. If a user hasn't set up your provider, your CLI commands won't clutter the help output.
+
+### Collect a secret privately (`ctx.register_private_input`)
+
+A form whose value goes from the Discord modal straight to your callback: it is never posted, added to the conversation or transcript, sent to a model, passed as a tool argument or logged by Hermes.
+
+```python
+def register(ctx):
+    async def connect(*, user_id: str, value: str) -> str:
+        await store_key(user_id, value)   # your storage; never log or echo `value`
+        return "Connected."               # shown only to that user
+
+    ctx.register_private_input(
+        "connect-acme", connect, title="Connect Acme", label="API key",
+        description="Connect your Acme account", command=True,   # adds /connect-acme
+        ttl_seconds=600, max_length=200)
+
+    def offer(args, **_):
+        return json.dumps(ctx.offer_private_input("connect-acme"))   # posts a button
+```
+
+- `register_private_input(name, submit, *, title, label, description="", button_label="Enter privately", command=False, ttl_seconds=600, max_length=1000)`. `submit(*, user_id, value)` is sync or async.
+- `offer_private_input(name)` (`aoffer_private_input` on the event loop) takes no user: the button is bound to the authenticated author of the current Discord turn, so a model can trigger the offer but never choose who it is for or see the value. It returns `{"ok": True, "message_id"}` or `{"ok": False, "error"}` (`unknown_input`, `no_user`, `unsupported_platform`, `gateway_unavailable`, ...).
+- Each form works once, only for its user, until it expires. A restart or plugin reload invalidates open forms; the user asks for a new one. A callback exception is logged by type only.
+- `command=True` commands appear when the Discord adapter connects, not on a mid-run plugin load. Where profiles share one bot, a command reaches the plugin of the profile the invoker is routed to, and `submit` runs inside that profile's scope.
+- Text you return is shown to the user; keeping the value out of your own logs, errors and storage is your plugin's job. A message the user types into the chat is not protected by this.
+
+### Send a direct message (`ctx.asend_dm`)
+
+Needs the `gateway.direct_messages` capability. Call it from the gateway's event loop (a periodic task, async hook or async command):
+
+```python
+result = await ctx.asend_dm(user_id, "Your review is ready.", idempotency_key=job_id)
+```
+
+`result.status` is `delivered` (with `message_id`), `not_sent` (certainly did not arrive, safe to retry) or `ambiguous` (may have arrived: reconcile, do not blindly resend). `result.error` is a short code. `idempotency_key` becomes Discord's enforced nonce (hashed when over 25 characters), which only deduplicates for a few minutes, so keep your own record. The message is sent whole (at most 2000 characters) and is not added to any conversation transcript. You choose `user_id`: take it from an identity you verified, never from model arguments. A profile without its own bot, served through the default one, can only message a user whose DMs `profile_routes` sends to it (`adapter_unavailable` otherwise). A cancelled call (shutdown) is `ambiguous`.
+
+### Run a periodic task in the gateway (`ctx.register_periodic_task`)
+
+```python
+async def drain():
+    ...  # take due jobs from your own durable store, send, record the outcome
+
+ctx.register_periodic_task("drain", drain, interval_seconds=60)
+```
+
+Runs while the messaging gateway serves (not in the CLI): once at start, then `interval_seconds` (at least 5) after each run ends, never overlapping, inside the owning profile's scope. Unload and reload stop further runs but let the one in progress finish, and the reloaded task starts only after it has. No run starts while `hermes pause` is engaged. At shutdown a run in progress gets ten seconds, then is cancelled, and `asend_dm` already answers `not_sent`; a run that ignores the cancel is logged and abandoned two seconds later. Cancelling does not stop a thread started with `asyncio.to_thread`. Exceptions are logged and the task runs again. Move blocking storage work to `asyncio.to_thread`. For hourly housekeeping that should wait for an idle host, use `register_idle_task`.
+
+None of these are available to plugins under `plugins.isolation: host`.
 
 ### Register slash commands
 
@@ -2947,6 +3059,9 @@ These are documented with the feature they belong to:
 | `ctx.register_approval_transport(name, present_fn)` | Adds a human approval channel that `security.approval.transport` can select | [Approval transports](../../user-guide/features/plugins.md#approval-transports) |
 | `ctx.post_message(text)` / `await ctx.apost_message(text)` | Posts a live, editable message into the calling session | [Posting a live message](../../user-guide/features/plugins.md#posting-a-live-message) |
 | `ctx.post_card(card, *, session_key=None, origin=None)` / `await ctx.apost_card(...)` | Posts a card into a conversation without a model turn (needs the `conversation.cards` capability) | [Posting a card](../../user-guide/features/plugins.md#posting-a-card) |
+| `ctx.register_private_input(...)` / `ctx.offer_private_input(name)` | A form whose value reaches only your callback | [Collect a secret privately](#collect-a-secret-privately-ctxregister_private_input) |
+| `await ctx.asend_dm(user_id, content)` | Sends one DM with a delivered / not sent / ambiguous outcome | [Send a direct message](#send-a-direct-message-ctxasend_dm) |
+| `ctx.register_periodic_task(name, callback, interval_seconds=...)` | Runs an async job in the gateway | [Run a periodic task](#run-a-periodic-task-in-the-gateway-ctxregister_periodic_task) |
 | `ctx.call_mcp(server, tool, arguments=None, timeout=30)` | Calls a tool on a configured MCP server listed in the plugin's `mcp_allowlist` | [Calling MCP servers from plugins](../../user-guide/features/plugins.md#calling-mcp-servers-from-plugins) |
 | `ctx.session_cwd()` / `ctx.session_surface()` | The calling session's working directory and client or messaging platform | [Plugin code inside the gateway](../../user-guide/features/plugins.md#plugin-code-inside-the-gateway) |
 | `ctx.register_tts_provider(provider)` | Adds a Python text-to-speech engine | [Python plugin providers](../../user-guide/features/tts.md#python-plugin-providers) |

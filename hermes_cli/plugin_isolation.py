@@ -57,6 +57,11 @@ HOST_UNSUPPORTED_CTX_METHODS: dict[str, str] = {
     "fork_session": "the returned handle tracks a fork thread of the live session agent in the Hermes process",
     "post_card": "the card is admitted on the gateway's event loop into a session it owns",
     "apost_card": "the card is admitted on the gateway's event loop into a session it owns",
+    "register_private_input": "the callback receives a secret on the gateway's event loop",
+    "offer_private_input": "the offer is posted on the gateway's event loop for the live turn's user",
+    "aoffer_private_input": "the offer is posted on the gateway's event loop for the live turn's user",
+    "asend_dm": "the send runs on the gateway's event loop through the live adapter",
+    "register_periodic_task": "the task runs on the gateway's event loop",
 }
 
 # Registered in-process only; skipped (with a warning, the plugin still loads) inside the host

@@ -145,6 +145,19 @@ class GatewayPluginInjectionMixin:
         self._plugin_injection_context = contextvars.copy_context()
         publish_gateway_message_host(self, self._schedule_plugin_message_injection)
 
+    def _start_plugin_periodic_tasks(self) -> None:
+        from gateway.plugin_periodic import PluginPeriodicScheduler
+
+        self._plugin_periodic = PluginPeriodicScheduler(self)
+        self._plugin_periodic.start(context=self._plugin_injection_context.copy())
+
+    async def _stop_plugin_services(self) -> None:
+        """No new plugin turns or periodic runs; runs in flight get a short grace."""
+        self._clear_plugin_message_injector()
+        scheduler = getattr(self, "_plugin_periodic", None)
+        if scheduler is not None:
+            await scheduler.stop()
+
     def _clear_plugin_message_injector(self) -> None:
         """Remove this runner's scheduler without clobbering a newer owner."""
         from hermes_cli.plugins import clear_published_gateway_message_host

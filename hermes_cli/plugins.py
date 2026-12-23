@@ -128,6 +128,15 @@ VALID_HOOKS: set[str] = {
     # shape as pre/post_api_request plus ``aux_task``; distinct events so turn-scoped
     # ``*_api_request`` subscribers never receive auxiliary traffic (#79733). Observers; fail-open.
     "pre_auxiliary_call", "post_auxiliary_call",
+    # on_model_attempt: once per primary model request attempt, retries and failures included; ids,
+    # provider/model, tokens, latency, cost - never content (agent/model_attempt_hooks.py).
+    "on_model_attempt",
+    # transform_provider_failure_reply: a failed turn whose primary model route is exhausted or
+    # unavailable; return a string to replace the reply (agent/provider_failure_reply.py).
+    "transform_provider_failure_reply",
+    # post_gateway_delivery: once per gateway message processed, with receipt and delivery times;
+    # ids and outcome only (gateway/delivery_timing.py). Observer; returns ignored.
+    "post_gateway_delivery",
     # transform_api_error_classification: once per failed API call BEFORE
     # agent/error_classifier.classify_api_error(). Kwargs: provider, model, status_code, error_type,
     # error_code, error_message, error_body, error, approx_tokens, context_length, num_messages.
@@ -227,7 +236,9 @@ VALID_HOOKS: set[str] = {
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
 # the shell-hook allow-list, so these are refused loudly instead of having output silently ignored.
-SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "pre_background_review"}
+SHELL_UNSUPPORTED_HOOKS: set[str] = {
+    "transform_api_error_classification", "pre_background_review", "transform_provider_failure_reply",
+}
 
 _env_enabled = env_var_enabled  # imported by plugins/memory
 
@@ -328,6 +339,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._plugin_platform_names: set[str] = set()
         self._cli_commands: dict[str, dict] = {}
         self._plugin_commands: dict[str, dict] = {}
+        self._private_inputs: dict[str, Any] = {}  # ctx.register_private_input
+        self._periodic_tasks: dict[str, Any] = {}  # ctx.register_periodic_task
         self._system_prompt_sections: dict[str, PluginSystemPromptSection] = {}
         self._plugin_skills: dict[str, dict[str, Any]] = {}
         self._plugin_rpc_methods: dict[str, Callable] = {}  # "plugin.<plugin_id>.<name>" -> handler

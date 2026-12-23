@@ -6,6 +6,9 @@ from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 
+from gateway.delivery_timing import (
+    DeliveryTally, admitted_turn, begin_delivery, join_admission, message_was_admitted,
+    note_message_dropped, report_delivery)
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
 from gateway.session_envelope import restore_native
@@ -59,6 +62,7 @@ async def admit_message(authority, event):
             committed.set_result(None)  # the row is durable (any status): a barrier may go on
     except AuthorityRefusal as exc:
         if exc.reason == 'stale_generation' and exc.field == 'route':
+            note_message_dropped()
             return None  # a later /stop or /new of the chat fenced it, as main cancels a queued row
         if exc.reason == 'invalid_params' and exc.field:
             # Refused before commit (_validate_native): a refusal notice instead of a generic turn error.
@@ -89,6 +93,7 @@ async def admit_message(authority, event):
         return None
     # Only the delivery waiter is process-local; execution reads the committed snapshot.
     authority.native_waiters.add(receipt.admission_id)
+    join_admission(_registry(authority, 'delivery_turns'), receipt.admission_id)
     waiter = authority.waiters.setdefault(receipt.admission_id, asyncio.get_running_loop().create_future())
     adopters = _marker_adopters(authority)
     if getattr(event, '_turn_marker_handoff', False):
@@ -111,7 +116,12 @@ async def admit_message(authority, event):
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
     try:
-        return await asyncio.shield(waiter)
+        response = await asyncio.shield(waiter)
+        if response is None:
+            row = admissions.get(admission_id=receipt.admission_id)
+            if row is not None and row.outcome == 'cancelled':
+                note_message_dropped()  # cancelled while queued: no turn will say so
+        return response
     except AuthorityRefusal as exc:
         row = admissions.get(admission_id=receipt.admission_id)
         if row is not None and row.status == 'terminal':
@@ -122,6 +132,7 @@ async def admit_message(authority, event):
             note_busy_parked(event)  # still queued (saved): answered after the pause, not dropped
         return pause_notice(authority, receipt.ref, exc.reason)
     finally:
+        _registry(authority, 'delivery_turns').pop(receipt.admission_id, None)
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
 
@@ -436,7 +447,8 @@ async def _execute_claimed(authority, ref, row):
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
             with _adapter_turn(authority.runner._adapter_for_source(event.source), event), \
-                    _wait_evidence(authority, ref, row, live.source, event):
+                    _wait_evidence(authority, ref, row, live.source, event), \
+                    admitted_turn(_registry(authority, 'delivery_turns'), row['admission_id']):
                 response = await authority.runner._handle_message(event)
             result = captured.get('terminal_result', captured.get('result'))
             if result is None:
@@ -473,6 +485,8 @@ async def _execute_claimed(authority, ref, row):
             return response
     finally:
         if not native:
+            if row['admission_id'] not in authority.native_waiters:  # none registered meanwhile
+                _registry(authority, 'delivery_turns').pop(row['admission_id'], None)
             # No adapter task awaits this turn to run its post-delivery callbacks: the drain runs them
             # once the turn settled and its reply went out (``fire_post_delivery``).
             _take_post_delivery(authority, row['admission_id'], event, route)
@@ -647,7 +661,7 @@ async def deliver_settled(authority, admission_id):
             authority, admission_id, ProcessingOutcome.SUCCESS if delivered else ProcessingOutcome.FAILURE)
 
 
-async def deliver_response(adapter, event, session_key, response):
+async def deliver_response(adapter, event, session_key, response, tally=None):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
@@ -658,18 +672,18 @@ async def deliver_response(adapter, event, session_key, response):
     # A Grok Voice hand-off the voice model already spoke: its text stays out of the channel unless
     # mirrored, attachments still go (``_process_message_background``'s rule).
     voice_only = event.voice_reply_consumed and not event.voice_text_mirror
-    results = []
+    tally = tally or DeliveryTally()
     async with prefetched_delivery_scopes(adapter, event), AsyncExitStack() as cleanup:
         extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0, cleanup=cleanup)
         metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
         if extracted.text_content and not voice_only:
             await adapter._send_final_text(event, session_key, extracted.text_content,
-                                           metadata, ttl > 0, ttl, results.append)
-        await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results) or voice_only,
-                                           record_delivery=results.append)
-    if voice_only and not results:
+                                           metadata, ttl > 0, ttl, tally.record_text)
+        await adapter._deliver_attachments(event, extracted, metadata, anything_sent=tally.attempted or voice_only,
+                                           record_delivery=tally.record)
+    if voice_only and not tally.attempted:
         return True  # the voice delivered it
-    return any(getattr(result, 'success', False) for result in results if result is not None)
+    return tally.succeeded
 
 
 async def _run_own_post_delivery(adapter, session_key, event):
@@ -708,7 +722,8 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
         # Like the first message's lifecycle, this sender adopts the turn's crash marker and
         # releases it only once the reply is ledgered (the marker moves onto ``event``).
         event._turn_marker_handoff = getattr(adapter, 'gateway_runner', None) is not None
-        delivered = False
+        delivered, tally, outcome = False, DeliveryTally(), None
+        begin_delivery(event)
         try:
             response = await adapter._message_handler(event)
             # The ledgered send releases the marker off the event it sends, and sends by the
@@ -716,13 +731,20 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             _move_marker(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
             _hand_back_delivery_choice(event, delivery_event)
-            delivered = await deliver_response(adapter, delivery_event, session_key, response)
+            delivered = await deliver_response(adapter, delivery_event, session_key, response, tally=tally)
+            outcome = tally.outcome
+        except asyncio.CancelledError:
+            outcome = 'delivered' if tally.text_sent else 'cancelled'
+            raise
         except Exception as exc:
+            outcome = 'delivered' if tally.text_sent else 'failed'
             if not accepted.done():
                 raise  # nothing was queued: the receive loop sees the failure as before
             logger.error('[%s] Queued busy follow-up failed: %s', adapter.name, exc, exc_info=True)
             await adapter._notify_turn_error(delivery_event, exc)
         finally:
+            if outcome and message_was_admitted():
+                await report_delivery(adapter, event, outcome)
             settle_busy_arrival(event)
             await close_observed_turn(event, delivered)
             # Clears the marker if no ledgered send did, then wakes the drain's bounded wait,

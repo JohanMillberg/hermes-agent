@@ -19,19 +19,26 @@ _HINT_LIMIT = 300
 _INPUT_ID = "hermes_vault_code_value"
 
 
-class _DropVaultCodeFrames(logging.Filter):
+class _DropSecretFrames(logging.Filter):
     """discord.py logs every raw gateway frame at DEBUG before any handler runs, so a modal submit would
-    put the code in agent.log with ``logging.level: DEBUG``. Drop frames that carry the code input."""
+    put its value in agent.log with ``logging.level: DEBUG``. Drop frames that carry a secret input."""
+
+    def __init__(self, input_id: str):
+        super().__init__()
+        self.input_id = input_id
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return _INPUT_ID not in record.getMessage()
+        return self.input_id not in record.getMessage()
 
 
-# The SDK's raw-frame loggers (``DiscordWebSocket.received_message``, the poll loop's "Received").
-for _name in ("discord.gateway",):
-    _logger = logging.getLogger(_name)
-    if not any(isinstance(f, _DropVaultCodeFrames) for f in _logger.filters):
-        _logger.addFilter(_DropVaultCodeFrames())
+def drop_gateway_frames_containing(input_id: str) -> None:
+    # The SDK's raw-frame logger (``DiscordWebSocket.received_message``, the poll loop's "Received").
+    logger = logging.getLogger("discord.gateway")
+    if not any(isinstance(f, _DropSecretFrames) and f.input_id == input_id for f in logger.filters):
+        logger.addFilter(_DropSecretFrames(input_id))
+
+
+drop_gateway_frames_containing(_INPUT_ID)
 
 
 def build_vault_code_view(discord, base):
