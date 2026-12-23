@@ -1189,7 +1189,7 @@ class GatewayBusySessionMixin:
 
         # A busy message never reaches _hm_admit_event before it is stored or sent to the run, so
         # screen it here. In place: the adapter keeps this object when we return False.
-        if not event.internal and await self._hm_pre_gateway_dispatch_hook(
+        if not event.internal and await self._hm_pre_gateway_dispatch_hook(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             event, event.source, in_place=True
         ) is None:
             return True

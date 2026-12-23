@@ -72,7 +72,7 @@ async def test_busy_message_is_screened_before_it_reaches_the_run(busy, mode, ca
 
 @pytest.mark.asyncio
 async def test_text_mode_queue_left_to_the_adapter_is_screened(busy):
-    runner, adapter, _agent, session_key, event, calls = busy
+    runner, adapter, _agent, _session_key, event, calls = busy
     runner._busy_text_mode = "queue"
     adapter._busy_text_mode = "queue"
     adapter._busy_text_debounce_seconds = 0
