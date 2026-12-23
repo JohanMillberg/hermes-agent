@@ -1,5 +1,8 @@
 """``ctx.asend_dm`` outcomes and ``ctx.register_periodic_task`` scheduling."""
 import asyncio
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -154,26 +157,30 @@ def test_unload_and_stop_cancel_running_tasks():
     manager, ctx = _context()
     cancelled = []
 
-    async def hang():
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.append(True)
-            raise
-
-    registration = ctx.register_periodic_task("drain", hang, interval_seconds=60)
-
     async def _go():
+        # The callback starts only after the profile scope is entered (off-loop), so wait for it.
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
         scheduler = _scheduler(manager, [0.0])
+        registration = ctx.register_periodic_task("drain", hang, interval_seconds=60)
         scheduler.tick()
-        await _settle()
+        await asyncio.wait_for(started.wait(), timeout=30)
         registration.dispose()
         scheduler.tick()
         await _settle()
         assert cancelled == [True]
+        started.clear()
         ctx.register_periodic_task("drain", hang, interval_seconds=60)
         scheduler.tick()
-        await _settle()
+        await asyncio.wait_for(started.wait(), timeout=30)
         await scheduler.stop(grace=0)
         scheduler.tick()
         assert cancelled == [True, True]
@@ -214,3 +221,11 @@ def test_shutdown_refuses_new_turns_while_periodic_tasks_get_their_grace():
     with pytest.raises(_Stop):
         asyncio.run(GatewayShutdownMixin._stop_begin_teardown(runner, SimpleNamespace()))
     assert seen == [True]
+
+
+def test_importing_the_plugin_system_does_not_load_the_gateway_platforms():
+    """Plugin discovery runs in the CLI, cron and library processes; the gateway surface stays lazy."""
+    code = "import sys, hermes_cli.plugins; print('gateway.platforms' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
+                         capture_output=True, text=True, check=True, timeout=120)
+    assert out.stdout.strip() == "False"

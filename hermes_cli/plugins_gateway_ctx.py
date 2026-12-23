@@ -9,10 +9,11 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
-from gateway.platforms.direct_message import DirectMessageResult
-from gateway.platforms.private_input import PrivateInputSpec
 from hermes_cli.plugins_capability_ctx import PluginCapabilityCtxMixin
 from hermes_cli.plugins_loader import _serialized_replacement
+
+if TYPE_CHECKING:  # runtime imports stay local: gateway.platforms is too heavy for plugin startup
+    from gateway.platforms.direct_message import DirectMessageResult
 
 logger = logging.getLogger("hermes_cli.plugins")
 
@@ -72,6 +73,7 @@ class PluginGatewayCtxMixin(PluginCapabilityCtxMixin):
         existing = self._manager._private_inputs.get(name)
         if existing is not None and existing.plugin_id != self.plugin_id:
             raise ValueError(f"private input {name!r} belongs to plugin {existing.plugin_id}")
+        from gateway.platforms.private_input import PrivateInputSpec
         spec = PrivateInputSpec(
             name=name, plugin_id=self.plugin_id, submit=submit, title=title, label=label,
             description=description, button_label=button_label, command=command,
@@ -95,6 +97,7 @@ class PluginGatewayCtxMixin(PluginCapabilityCtxMixin):
         """DM *user_id* on Discord through this profile's bot, from the gateway loop (a periodic task,
         an async hook or command). Needs ``gateway.direct_messages``. Never raises except on
         cancellation: treat a cancelled send as ``ambiguous``."""
+        from gateway.platforms.direct_message import DirectMessageResult
         if not self._granted_in_own_home(DIRECT_MESSAGE_CAPABILITY):
             return DirectMessageResult("not_sent", error="capability_not_granted")
         from hermes_cli.plugin_messages import _gateway_loop, _on_gateway_loop
