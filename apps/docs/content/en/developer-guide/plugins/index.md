@@ -2071,11 +2071,12 @@ internal events). Filter on `platform` and `chat_type`, e.g. `"discord"` and `"d
 | `platform`, `chat_type`, `chat_id`, `user_id`, `message_id` | the inbound message |
 | `session_id`, `turn_id` | the agent turn that answered; `""` for a command or a message that ran no turn |
 | `received_at`, `delivered_at` | epoch seconds; `delivered_at` is `None` unless `outcome == "delivered"` |
-| `outcome` | `"delivered"`, `"failed"`, or `"no_reply"` (nothing to send) |
+| `outcome` | `"delivered"` (the reply text was sent; attachments count only for a reply without text), `"failed"`, `"cancelled"` (stopped or superseded before it was sent), or `"no_reply"` (nothing to send) |
 | `streamed` | the reply reached the chat by streaming; `delivered_at` is when the turn confirmed it |
 
-Messages queued behind a running turn and answered in the same processing pass share one event: the
-first message's `received_at`, the last turn's ids.
+A message queued behind a running turn, or one that interrupts it, gets its own event, and the
+earlier message's event fires before the follow-up turn starts. A message steered into a running
+turn gets none.
 
 ### Where each hook fires [#hook-fire-sites]
 

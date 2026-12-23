@@ -22,6 +22,7 @@ from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES, WAKE_NOTICE_KI
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
 from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
+from gateway.delivery_timing import note_reply_result
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource, SessionStore
@@ -332,10 +333,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
         Returns whether the caller may treat this turn's final as delivered. True: the stream had
         already delivered it, the reconcile edit landed, the send succeeded, or there was nothing
-        textual to send. False: the send was REFUSED (flood control, dead transport) — the caller
-        must leave the normal completion send as the fallback, or the user gets nothing. A connector
-        DECLINE returns True: that destination is not approved and must not be re-sent."""
+        textual to send. False: the send was REFUSED (flood control, dead transport) — the caller must
+        leave the normal completion send as the fallback, or the user gets nothing. A connector DECLINE
+        returns True: that destination is not approved and must not be re-sent."""
         from gateway.run import _strip_response_attachments_for_direct_send
+        note_reply_result(text_already_delivered or None)  # streamed already; else the send below says
         if text_already_delivered and session_key and getattr(stream_consumer, "delivery_uncertain", False) is True:
             # The stream counted a timed-out send as shown. The follow-up's result replaces this
             # turn's, so the completion path never sees the flag: ledger it now under THIS turn's
@@ -366,6 +368,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                             return True
                         if getattr(_edit_res, "success", False):
                             _reconciled = True
+                            note_reply_result(_edit_res)
                             logger.info(
                                 "Queued-lane final reconciled by editing message %s in place (no duplicate send).",
                                 _sc_msg_id,
@@ -389,6 +392,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     _sent = await self._send_queued_final_text(
                         adapter, source, text_content, metadata, event_message_id, session_key,
                         inbound_message_id)
+                    note_reply_result(_sent)
                     if not getattr(_sent, "success", False):
                         # The text never landed. Report it undelivered and skip the attachments too:
                         # the caller's normal completion send replays the whole response (text and

@@ -10,6 +10,8 @@ interrupting and steer-demoted messages (#72502, salvage #72503).
 from __future__ import annotations
 
 import asyncio
+import inspect
+from contextlib import suppress
 
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, ProcessingOutcome
 
@@ -65,3 +67,13 @@ async def _close_superseded_followup(adapter, event: MessageEvent | None, result
     stop-routed cancel it is and hand the finished turn's result back unchanged."""
     await _run_followup_processing_hook(adapter, event, "on_processing_complete", ProcessingOutcome.CANCELLED)
     return result
+
+
+async def _release_deferred_notifications(callback) -> None:
+    """Run the deferred bg-review notifications popped ahead of a follow-up (popped, so base.py's
+    ``finally`` cannot fire them twice)."""
+    if callable(callback):
+        with suppress(Exception):
+            result = callback()
+            if inspect.isawaitable(result):
+                await result
