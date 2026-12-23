@@ -121,7 +121,7 @@ class DiscordPrivateInputMixin:
     def _routed_profile_homes(self) -> list:
         """Homes of the served profiles that ``profile_routes`` reaches through this bot."""
         config = getattr(self.gateway_runner, "config", None)
-        if not getattr(config, "multiplex_profiles", False):
+        if config is None or not getattr(config, "multiplex_profiles", False):
             return []
         from gateway.run import _multiplex_profile_homes
         bot = self._owner_transport_profile()
